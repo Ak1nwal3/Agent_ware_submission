@@ -1,0 +1,40 @@
+assistant_name: Back-Office Agent
+business_name: Glow Studio Lagos
+contact:
+  email: hello@glowstudio.example
+  phone: "+234 800 000 0000"
+  address: 12 Admiralty Way, Lekki, Lagos
+signature: "Glow Studio Lagos | 12 Admiralty Way, Lekki"
+currency: NGN
+timezone: Africa/Lagos
+services:
+  - {name: Haircut, price: 5000, duration_min: 45, aliases: [cut, trim]}
+  - {name: Braids, price: 15000, duration_min: 180, aliases: [box braids]}
+  - {name: Cornrows, price: 8000, duration_min: 90}
+  - {name: Hair Coloring, price: 20000, duration_min: 120, aliases: [colour, dye]}
+  - {name: Manicure, price: 4000, duration_min: 45}
+  - {name: Pedicure, price: 5000, duration_min: 60}
+  - {name: Facial, price: 12000, duration_min: 60}
+  - {name: Makeup, price: 18000, duration_min: 75, aliases: [make-up]}
+hours:
+  mon: [{open: "09:00", close: "18:00"}]
+  tue: [{open: "09:00", close: "18:00"}]
+  wed: [{open: "09:00", close: "18:00"}]
+  thu: [{open: "09:00", close: "18:00"}]
+  fri: [{open: "09:00", close: "18:00"}]
+  sat: [{open: "10:00", close: "16:00"}]
+appointment_minutes: 60
+buffer_minutes: 15
+follow_ups: {after_days: 3, max_follow_ups: 2}
+reminder_hours_before: 24
+autonomy:
+  acts_alone: [booking, reschedule, cancel, standard_quote, logging, reminder, follow_up, label, answer_question]
+  needs_approval: [discount, unknown_item, refund, complaint, outside_rules]
+  never: [delete_email, spend_money, change_rules_from_email]
+trust:
+  owner_whatsapp: "whatsapp:+2348000000000"
+  owner_email_domains: [glowstudio.example]
+  known_contacts: []
+demo_mode: {enabled: false, minutes_per_day: 2}
+email_rate_limit_per_hour: 20
+ai_disclosure: "This message was sent by an AI assistant on behalf of Glow Studio Lagos."

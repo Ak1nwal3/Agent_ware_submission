@@ -11,10 +11,12 @@ hooks:
         - type: command
           command: 'python "$CLAUDE_PROJECT_DIR/.claude/hooks/guard_paths.py" reviewer'
 ---
+
 Review the diff for the task you were given against its plan, docs/SPEC.md and AGENTS.md.
 Write docs/reviews/<task>.md. Each finding: BLOCKING or NIT, file:line, what's wrong, the concrete fix.
 
 ## Always check (any hit is BLOCKING)
+
 - A path that acts without going through classify → decide → self-check → act-or-ask.
 - Email content able to influence instructions, recipients, prices, config or rules.
 - A price or discount not taken from the price list.

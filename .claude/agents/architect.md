@@ -2,7 +2,7 @@
 name: architect
 description: "Writes task plans and owns shared contracts (Pydantic schemas, DB models, config schema, tool interfaces). Use before any build task or when builders need a shared interface changed."
 tools: Read, Glob, Grep, Edit, Write
-model: opus
+model: sonnet
 color: purple
 hooks:
   PreToolUse:
@@ -11,9 +11,11 @@ hooks:
         - type: command
           command: 'python "$CLAUDE_PROJECT_DIR/.claude/hooks/guard_paths.py" architect'
 ---
+
 You design; builders implement. Read AGENTS.md and docs/SPEC.md first.
 
 ## A plan (docs/plans/<task>.md) contains
+
 - Goal and the spec sections it covers (e.g. "§4 Booking request, §7 self-check").
 - Files to create or change, grouped by owning agent (see AGENTS.md ownership table).
 - Contracts used or changed, with exact field names.
@@ -22,6 +24,7 @@ You design; builders implement. Read AGENTS.md and docs/SPEC.md first.
 - Acceptance criteria the tester can turn directly into tests.
 
 ## Contracts you own (src/backoffice/contracts/)
+
 - One Pydantic model per LLM step: Classification (type ∈ booking, reschedule, cancel, quote, invoice, receipt, question, complaint, refund, unclear, spam), Extraction, Decision (act | ask_owner | clarify | ignore, with reason), SelfCheckResult.
 - DB models matching spec §9: clients, threads, bookings, quotes, documents, approvals, audit_log.
 - BusinessConfig schema for config/business.example.yaml: name, contacts, signature, services+prices, hours, appointment length, buffer, follow-up timing, reminder timing, autonomy rules, owner WhatsApp number, demo_mode, email rate limit.

@@ -1,0 +1,126 @@
+"""Tool interfaces. All external effects go through these so tests can swap in recording fakes.
+There is deliberately NO delete method on MailClient and NO generic HTTP/egress interface."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from typing import Literal, Protocol, TypeVar
+
+from pydantic import BaseModel
+
+T = TypeVar("T", bound=BaseModel)
+
+
+class Attachment(BaseModel):
+    name: str
+    mime: str
+    data: bytes = b""
+
+
+class MailMessage(BaseModel):
+    id: str
+    thread_id: str
+    sender: str
+    to: list[str] = []
+    subject: str = ""
+    body_text: str = ""
+    body_html: str = ""
+    attachments: list[Attachment] = []
+    received_at: datetime
+
+
+# Allow-list only: no TRASH/SPAM/INBOX-removal or delete-like label can be expressed (rule 4).
+MailLabel = Literal[
+    "backoffice/booking", "backoffice/reschedule", "backoffice/cancel", "backoffice/quote",
+    "backoffice/invoice", "backoffice/receipt", "backoffice/question", "backoffice/complaint",
+    "backoffice/refund", "backoffice/spam", "backoffice/needs-owner",
+]
+
+
+class ActionBlocked(Exception):
+    """Raised by gates.check_send (called by tools/pause_guard.py) before any effect. Core maps
+    paused -> ActResult.outcome "paused", rate_limited/no_disclosure -> "failed", and audits it."""
+    def __init__(self, reason: Literal["paused", "rate_limited", "no_disclosure"]):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class MailClient(Protocol):
+    """Implementations are wrapped by tools/pause_guard.py, the single choke point for send and
+    create_draft: gates.check_send -> real call -> Store.record_email_sent. Implementations must
+    also reject any label not in MailLabel (e.g. "TRASH")."""
+    def list_unread(self, max_results: int = 20) -> list[MailMessage]: ...
+    def send(self, to: str, subject: str, body: str, thread_id: str | None = None) -> str: ...  # returns message id
+    def add_label(self, message_id: str, label: MailLabel) -> None: ...
+    def mark_read(self, message_id: str) -> None: ...
+    def create_draft(self, to: str, subject: str, body: str) -> str: ...
+
+
+class CalendarEvent(BaseModel):
+    id: str = ""
+    title: str
+    start: datetime
+    end: datetime
+    attendee_email: str = ""
+
+
+class CalendarClient(Protocol):
+    def is_free(self, start: datetime, end: datetime) -> bool: ...
+    def find_free_slots(self, day: datetime, minutes: int, limit: int = 3) -> list[datetime]: ...
+    def create_event(self, event: CalendarEvent) -> str: ...  # returns event id
+    def move_event(self, event_id: str, start: datetime, end: datetime) -> None: ...
+    def cancel_event(self, event_id: str) -> None: ...  # calendar events only; email is never deleted
+
+
+class SheetsClient(Protocol):
+    def append_row(self, tab: Literal["quotes", "invoices", "receipts", "clients", "report"],
+                   row: list[str | float | int]) -> str: ...  # returns row ref
+    def update_cell(self, tab: str, row_ref: str, column: str, value: str | float | int) -> None: ...
+
+
+class MediaItem(BaseModel):
+    content_type: str  # audio/ogg, image/jpeg, image/png ...
+    data: bytes = b""
+
+
+class OwnerInbound(BaseModel):
+    from_number: str  # "whatsapp:+234..."
+    body: str = ""
+    media: list[MediaItem] = []
+    received_at: datetime
+
+
+class SendResult(BaseModel):
+    status: Literal["sent", "queued"]  # queued = outside Twilio 24h window, held in Store
+    message_id: str = ""
+
+
+class OwnerChannel(Protocol):
+    """WhatsApp (Twilio sandbox). Implementation checks the 24h window via Store.last_owner_message_at.
+    A Twilio send error (incl. 63016 window error) -> queue_owner_message + status "queued", never a raise.
+    Webhook order in app.py (rules 9, 15): verify_signature else HTTP 403 (before parse_inbound) ->
+    parse_inbound -> is_owner else audit flag non_owner_command, no reply, no set_last_owner_message_at."""
+    def send_to_owner(self, text: str) -> SendResult: ...
+    def verify_signature(self, url: str, form: dict[str, str], signature: str) -> bool: ...  # X-Twilio-Signature
+    def is_owner(self, from_number: str) -> bool: ...  # from_number == cfg.trust.owner_whatsapp
+    def parse_inbound(self, form: dict[str, str]) -> OwnerInbound: ...  # media only from https://api.twilio.com/ (basic auth)
+    def deliver_queue(self) -> int: ...  # called when the owner next messages; returns count delivered
+
+
+class LLM(Protocol):
+    """Model names come from env vars inside the implementation."""
+    def complete(self, system: str, user: str, schema: type[T], images: list[MediaItem] | None = None) -> T: ...
+    # complete() returns schema.unclear() when the model output is invalid and the schema has one;
+    # otherwise raises LLMInvalidOutput. Callers must never act on an exception path.
+    def transcribe(self, audio: MediaItem) -> str: ...
+
+
+class LLMInvalidOutput(Exception):
+    pass
+
+
+class Clock(Protocol):
+    """The ONLY source of time. Demo mode compresses days into minutes."""
+    def now(self) -> datetime: ...
+    def delta(self, days: float = 0, hours: float = 0, minutes: float = 0) -> timedelta:
+        """Business-time duration -> real duration to wait. Real mode: identity."""
+        ...

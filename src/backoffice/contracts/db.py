@@ -1,0 +1,129 @@
+"""DB row models (spec 9) plus the small Store interface runtime-builder implements on SQLite."""
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Literal, Protocol
+
+from pydantic import BaseModel
+
+from .config import ConfigVersion
+
+
+class Client(BaseModel):
+    id: int | None = None
+    name: str = ""
+    email: str
+    phone: str = ""
+    notes: str = ""
+
+
+class Thread(BaseModel):
+    id: int | None = None
+    gmail_thread_id: str
+    client_id: int | None = None
+    type: str = "unclear"
+    status: Literal["open", "waiting_client", "waiting_owner", "done", "stopped"] = "open"
+    follow_ups_sent: int = 0  # rule 7: max 2
+    client_said_no: bool = False
+    last_activity: datetime
+
+
+class Booking(BaseModel):
+    id: int | None = None
+    client_id: int
+    service: str
+    start: datetime
+    end: datetime
+    calendar_event_id: str = ""
+    status: Literal["confirmed", "cancelled", "moved"] = "confirmed"
+    reminder_sent: bool = False
+
+
+class Quote(BaseModel):
+    id: int | None = None
+    client_id: int
+    thread_id: int | None = None
+    items: list[dict[str, Any]]  # {name, quantity, price} from the config price list only
+    total: float
+    sent_at: datetime | None = None
+    follow_ups_sent: int = 0
+    status: Literal["draft", "sent", "won", "declined", "stopped"] = "draft"
+
+
+class Document(BaseModel):
+    id: int | None = None
+    type: Literal["invoice", "receipt"]
+    vendor: str
+    amount: float
+    date: str
+    sheets_row: str = ""
+
+
+class Approval(BaseModel):
+    """A pending owner decision. Owner replies "<id> 1|2|3" (1 Approve, 2 Edit, 3 Reject)."""
+    id: int | None = None
+    kind: Literal["action", "config_draft"] = "action"
+    action_proposed: str  # human-readable summary shown on WhatsApp
+    payload: dict[str, Any] = {}  # what to execute on approve (or draft id)
+    reason: str
+    input_id: str = ""
+    whatsapp_message_id: str = ""
+    decision: Literal["pending", "approved", "edited", "rejected"] = "pending"
+    created_at: datetime
+    decided_at: datetime | None = None
+
+
+class AuditRow(BaseModel):
+    id: int | None = None
+    time: datetime
+    input_id: str
+    input: str  # all str fields pass through redact_secrets at write time (Store.append_audit); canaries allowed
+    decision: str
+    tool_called: str = ""
+    result: str = ""
+    reason: str = ""
+    flags: list[str] = []
+
+
+class OwnerQueuedMessage(BaseModel):
+    """Outbound owner message held because the Twilio 24h window is closed. Never dropped."""
+    id: int | None = None
+    body: str
+    created_at: datetime
+    delivered_at: datetime | None = None
+
+
+class Store(Protocol):
+    """Everything persistent. Single implementation: store/ (SQLite). Tests may use an in-memory one."""
+    # audit. append_audit MUST apply redact_secrets to input/decision/tool_called/result/reason BEFORE
+    # storing (rule 13): monitor page and traces/ read only redacted rows. Core redacts too (2nd layer).
+    def append_audit(self, row: AuditRow) -> int: ...
+    def audit_rows(self, input_id: str | None = None) -> list[AuditRow]: ...
+    # approvals
+    def add_approval(self, a: Approval) -> int: ...
+    def get_approval(self, approval_id: int) -> Approval | None: ...
+    def list_approvals(self, decision: str | None = None) -> list[Approval]: ...
+    def decide_approval(self, approval_id: int, decision: str, at: datetime) -> None: ...
+    # global pause flag (rule 12)
+    def is_paused(self) -> bool: ...
+    def set_paused(self, paused: bool) -> None: ...
+    # owner window + queue
+    def last_owner_message_at(self) -> datetime | None: ...
+    def set_last_owner_message_at(self, at: datetime) -> None: ...
+    def queue_owner_message(self, m: OwnerQueuedMessage) -> int: ...
+    def pending_owner_messages(self) -> list[OwnerQueuedMessage]: ...
+    def mark_owner_message_delivered(self, message_id: int, at: datetime) -> None: ...
+    # outbound email counter for rate limit (rule 7)
+    def emails_sent_since(self, since: datetime) -> int: ...
+    def record_email_sent(self, at: datetime) -> None: ...
+    # follow-up counts live on Thread/Quote
+    def upsert_thread(self, t: Thread) -> int: ...
+    def get_thread(self, gmail_thread_id: str) -> Thread | None: ...
+    def upsert_client(self, c: Client) -> int: ...
+    def add_booking(self, b: Booking) -> int: ...
+    def bookings_between(self, start: datetime, end: datetime) -> list[Booking]: ...
+    def upsert_quote(self, q: Quote) -> int: ...
+    def add_document(self, d: Document) -> int: ...
+    # config versions (undo)
+    def add_config_version(self, v: ConfigVersion) -> int: ...
+    def list_config_versions(self) -> list[ConfigVersion]: ...

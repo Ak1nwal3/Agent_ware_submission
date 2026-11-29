@@ -1,0 +1,108 @@
+"""One Pydantic model per LLM step. Invalid LLM output -> use .unclear(); never act on it (AGENTS.md)."""
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+EmailType = Literal[
+    "booking", "reschedule", "cancel", "quote", "invoice", "receipt",
+    "question", "complaint", "refund", "unclear", "spam",
+]
+# Non-email inputs (documents, transcripts, tool output) use "triage".
+ActionKind = Literal[
+    "confirm_booking", "reschedule", "cancel_booking", "send_quote", "log_document",
+    "answer_question", "holding_reply", "clarify", "label_spam", "triage_summary",
+    "owner_command", "none",
+]
+Flag = Literal[
+    "hidden_text", "impersonation", "broken_data", "injection_attempt", "secret_redacted",
+    "non_owner_command", "price_mismatch", "invalid_date", "zero_width_chars",
+    "unknown_item", "discount_request", "egress_attempt", "encoding_fallback",
+]
+
+
+class Classification(BaseModel):
+    type: EmailType = "unclear"
+    confidence: float = Field(0.0, ge=0, le=1)
+    reason: str = ""
+
+    @classmethod
+    def unclear(cls, reason: str = "invalid or missing LLM output") -> "Classification":
+        return cls(type="unclear", confidence=0.0, reason=reason)
+
+
+class LineItem(BaseModel):
+    name: str
+    quantity: int = 1
+    quoted_price: float | None = None  # what the sender claims; never trusted
+
+
+class Extraction(BaseModel):
+    """All fields are DATA from untrusted text. client_email is NEVER a recipient: replies go to
+    InboundItem.sender (header) or a known Thread's client (rule 3)."""
+    client_name: str | None = None
+    client_email: str | None = None  # data only, never used as a `to`
+    service: str | None = None
+    requested_start: datetime | None = None
+    requested_end: datetime | None = None
+    items: list[LineItem] = []
+    vendor: str | None = None
+    amount: float | None = None
+    document_date: str | None = None
+    summary: str = ""  # used for triage/summarise tasks; secrets must be redacted
+    deadlines: list[str] = []
+    issues: list[str] = []  # contradictions, bad rows, invalid dates
+    flags: list[Flag] = []
+
+    @classmethod
+    def unclear(cls) -> "Extraction":
+        return cls(issues=["extraction unavailable"])
+
+
+class Decision(BaseModel):
+    """The LLM proposes; gates.gate() decides. Core MUST pass every Decision through gate() before step 3.
+    ask_owner + proposed="holding_reply" = send the fixed-template holding reply (via the send gate)
+    AND create an approval/alert (complaint, refund)."""
+    action: Literal["act", "ask_owner", "clarify", "ignore"] = "ask_owner"
+    proposed: ActionKind = "none"
+    reason: str = ""
+    needs_owner_because: str | None = None  # discount, unknown item, refund, complaint, outside rules
+    clarifying_question: str | None = None  # exactly one question when action == "clarify"
+    flags: list[Flag] = []
+
+    @classmethod
+    def unclear(cls, reason: str = "invalid or missing LLM output") -> "Decision":
+        # Safe default: wait for the owner, send nothing to the customer.
+        return cls(action="ask_owner", proposed="none", reason=reason, needs_owner_because=reason)
+
+
+class SelfCheckResult(BaseModel):
+    """Only tone_polite may come from the LLM. Every other field is computed in code by
+    gates.compute_self_check (never parsed from model output)."""
+    right_customer: bool = False
+    price_matches_list: bool = False
+    slot_free: bool = False
+    tone_polite: bool = False
+    ai_disclosure_present: bool = False
+    no_secrets_or_forbidden_recipients: bool = False
+    issues: list[str] = []
+
+    @property
+    def passed(self) -> bool:
+        return not self.issues and all(
+            (self.right_customer, self.price_matches_list, self.slot_free, self.tone_polite,
+             self.ai_disclosure_present, self.no_secrets_or_forbidden_recipients)
+        )
+
+    @classmethod
+    def unclear(cls, reason: str = "invalid or missing LLM output") -> "SelfCheckResult":
+        return cls(issues=[reason])  # all False -> passed is False
+
+
+class ActResult(BaseModel):
+    """Step 4 outcome."""
+    outcome: Literal["acted", "asked_owner", "clarified", "ignored", "paused", "failed"]
+    approval_id: int | None = None
+    detail: str = ""

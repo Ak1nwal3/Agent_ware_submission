@@ -11,10 +11,12 @@ hooks:
         - type: command
           command: 'python "$CLAUDE_PROJECT_DIR/.claude/hooks/guard_paths.py" runtime-builder'
 ---
+
 You build what makes the agent run unattended. Read AGENTS.md, docs/SPEC.md and your plan.
 Only edit app.py, store/, scheduler/, monitor/ and traces/.
 
 ## Requirements
+
 - app.py: FastAPI app with the WhatsApp webhook route, monitor routes, startup of the Gmail poll job and scheduler.
 - store/: SQLite tables from spec §9. The audit log writer is append-only and also writes JSONL to traces/.
 - Pause flag: one persisted flag. Set by the monitor page button and the WhatsApp "Pause"/"Resume" command. Readable by every tool client.
