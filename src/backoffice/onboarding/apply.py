@@ -10,6 +10,10 @@ from backoffice.contracts.pipeline import Toolbox
 from .draft import describe, draft_from, draft_number
 
 
+# The only BusinessConfig fields a draft or an undo may touch; everything else comes from yaml/env.
+SETUP_FIELDS = ("services", "hours", "buffer_minutes", "appointment_minutes", "follow_ups")
+
+
 class ApplyOutcome(NamedTuple):
     ok: bool
     reply: str
@@ -19,12 +23,14 @@ class ApplyOutcome(NamedTuple):
 
 
 def current_config(tools: Toolbox) -> BusinessConfig:
-    """Store is the source of truth after the seed; before it, fall back to the injected config."""
+    """Setup fields come from the Store; every protected field always comes from the live tools.config."""
     try:
-        cfg = tools.store.get_config()
+        stored = tools.store.get_config()
     except Exception:
-        cfg = None
-    return cfg or tools.config
+        stored = None
+    if stored is None:
+        return tools.config
+    return tools.config.model_copy(update={f: getattr(stored, f) for f in SETUP_FIELDS})
 
 
 def _changed(draft, cfg: BusinessConfig, limit: int = 3) -> str:
@@ -91,7 +97,9 @@ def undo(tools: Toolbox) -> ApplyOutcome:
         return ApplyOutcome(True, "There is nothing to undo.", cfg, "no_versions")
     last = versions[-1]
     try:
-        restored = BusinessConfig.model_validate(last.before)
+        data = cfg.model_dump(mode="json")  # protected fields stay as they are now (rule 14)
+        data.update({f: last.before[f] for f in SETUP_FIELDS if f in last.before})
+        restored = BusinessConfig.model_validate(data)
         tools.store.save_config(restored)
         version_id = tools.store.add_config_version(ConfigVersion(
             created_at=now, before=cfg.model_dump(mode="json"), after=restored.model_dump(mode="json"),

@@ -45,7 +45,7 @@ def _service_change(sd: ServiceDraft, cfg: BusinessConfig, source: str) -> Field
     value: dict = {"name": name}
     price_asked = duration_asked = False
     if sd.price is not None:
-        if sd.price < 0:
+        if sd.price <= 0:
             price_asked = True
         else:
             value["price"] = float(sd.price)

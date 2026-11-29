@@ -304,12 +304,17 @@ def test_voice_is_transcribed_once_and_secrets_are_redacted():
 # ---- criterion 11: invalid/empty LLM output never changes anything --------------------------
 def test_invalid_llm_output_asks_to_resend_without_changing_anything():
     tb = make_toolbox(mode="invalid")
+    # typed text: invalid LLM output is "unclear" -> not handled, M2 answers with its help text
     r = handle_owner_message(inbound("Braids are now 16,000"), tb)
-
-    assert r.handled is True and "couldn't read" in r.reply
-    assert len(tb.owner_fake.alerts) == 1
+    assert r.handled is False and r.reply == "" and tb.owner_fake.alerts == []
     assert tb.store.get_config() is None and tb.store.list_approvals() == []
     assert decisions(tb, "w1") == ["config_input_received", "config_extracted", "config_ignored"]
+
+    # media: invalid output still gets the unreadable/resend reply
+    r2 = handle_owner_message(inbound("", message_id="w2", media=[MediaItem(content_type="image/jpeg", data=JPG)]), tb)
+    assert r2.handled is True and "couldn't read" in r2.reply
+    assert len(tb.owner_fake.alerts) == 1
+    assert tb.store.get_config() is None and tb.store.list_approvals() == []
 
 
 def test_empty_extraction_for_a_non_config_text_is_not_handled():

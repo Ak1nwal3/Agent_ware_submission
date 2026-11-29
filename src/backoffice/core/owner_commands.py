@@ -15,7 +15,8 @@ from .audit import audit
 _APPROVAL = re.compile(r"^\s*#?(\d+)\s+([123])\b\s*(.*)$", re.S)
 _SWITCH = re.compile(r"^\s*(pause|resume)\s*[.!]?\s*$", re.I)
 _HELP = re.compile(r"^\s*(hi|hello|hey|help|\?)\s*[.!?]*\s*$", re.I)
-_LOCK = threading.Lock()  # one owner command at a time: parallel webhooks must not double-execute
+_UNDO = re.compile(r"^\s*undo(\s+last\s+change)?\s*[.!]?\s*$", re.I)
+_LOCK =threading.Lock()  # one owner command at a time: parallel webhooks must not double-execute
 
 
 def handle_owner_message(msg: OwnerInbound, tools: Toolbox) -> None:
@@ -56,9 +57,27 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
         _say(tools, OT.paused() if on else OT.resumed())
         return
 
+    from backoffice import onboarding  # lazy: onboarding imports core.audit/safety
+
+    def run(res) -> bool:
+        if res.applied and res.config is not None:  # next booking must use the new prices
+            tools.config = res.config
+        return res.handled
+
+    if msg.media:  # photo / voice note -> config draft, never the email pipeline
+        if run(onboarding.handle_owner_message(msg, tools)):
+            return
+        _say(tools, OT.help_text(pending(), None))
+        return
+    if _UNDO.match(text):
+        run(onboarding.handle_undo(msg, tools))
+        return
+
     m = _APPROVAL.match(text)
     if not m:
         greet = bool(_HELP.match(text))
+        if not greet and run(onboarding.handle_owner_message(msg, tools)):
+            return
         log("owner_help", "greeting" if greet else "unrecognised", "not in the fixed command grammar")
         _say(tools, OT.help_text(pending(), None if greet else text))
         return
@@ -68,12 +87,20 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
         log("owner_rejected_id", f"id {aid}", "no such approval")
         _say(tools, OT.no_such(aid, pending()))
         return
+    if ap.kind == "config_draft":  # before the "already decided" check: superseded drafts get a redirect
+        if choice == "2" and extra and ap.decision == "pending":  # text after "<id> 2" is the correction
+            run(onboarding.handle_owner_message(
+                msg.model_copy(update={"body": extra, "media": [],
+                                       "message_id": f"{msg.message_id}:edit" if msg.message_id else ""}), tools))
+        else:
+            run(onboarding.handle_approval_reply(aid, choice, msg, tools))
+        return
     if ap.decision != "pending":
         log("owner_stale_id", f"id {aid} is {ap.decision}", "already decided")
         _say(tools, OT.already(aid, ap.decision))
         return
     if ap.kind != "action":
-        log("owner_unsupported", f"kind {ap.kind}", "config drafts are handled in M3")
+        log("owner_unsupported", f"kind {ap.kind}", "unknown approval kind")
         _say(tools, OT.unsupported(aid))
         return
 

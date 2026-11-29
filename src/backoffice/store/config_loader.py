@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import logging
 import os
 
 import yaml
 from pydantic import ValidationError
 
 from ..contracts.config import BusinessConfig
+from ..onboarding.apply import SETUP_FIELDS
+
+log = logging.getLogger(__name__)
 
 
 def load_config(path: str | None = None) -> BusinessConfig:
@@ -21,10 +25,16 @@ def load_config(path: str | None = None) -> BusinessConfig:
 
 
 def load_or_seed_config(store, path: str | None = None) -> BusinessConfig:
-    """Store is the source of truth after the first start; the yaml is only the seed."""
-    cfg = store.get_config()
-    if cfg is not None:
-        return cfg
-    cfg = load_config(path)
-    store.save_config(cfg)
-    return cfg
+    """yaml + env own everything except the setup fields, which come from the stored copy (rule 14)."""
+    base = load_config(path)
+    stored = store.get_config()
+    if stored is None:
+        store.save_config(base)
+        return base
+    merged = base.model_dump()
+    merged.update({k: getattr(stored, k) for k in SETUP_FIELDS})
+    try:
+        return BusinessConfig.model_validate(merged)
+    except ValidationError:
+        log.exception("stored config invalid, falling back to yaml")
+        return base

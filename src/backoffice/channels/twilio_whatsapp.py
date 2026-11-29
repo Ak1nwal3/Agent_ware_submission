@@ -110,5 +110,6 @@ class TwilioOwnerChannel:
                 continue
             if len(data) <= MAX_MEDIA:
                 media.append(MediaItem(content_type=ctype, data=data))
-        return OwnerInbound(from_number=form.get("From", ""), body=form.get("Body", ""),
+        mid = "".join(c for c in (form.get("MessageSid") or "").strip() if c.isascii() and c.isalnum())[:64]
+        return OwnerInbound(message_id=mid, from_number=form.get("From", ""), body=form.get("Body", ""),
                             media=media, received_at=self._clock.now())

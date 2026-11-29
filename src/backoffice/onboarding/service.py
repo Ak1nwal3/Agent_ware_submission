@@ -113,9 +113,22 @@ def _find_by_input(tools: Toolbox, message_id: str) -> Approval | None:
     return None
 
 
+def _open_draft_text(tools: Toolbox, cfg: BusinessConfig) -> str:
+    """Code-built text of the open draft (its changes and questions) so a bare answer has a target."""
+    pending = pending_draft(tools.store)
+    if pending is None:
+        return ""
+    try:
+        draft, n = draft_from(pending), draft_number(pending)
+        text = render_summary(draft, cfg, n)
+        return text + ("\n" + render_questions(draft, cfg, n) if unresolved(draft) else "")
+    except Exception:
+        return ""
+
+
 def _extract(tools: Toolbox, cfg: BusinessConfig, source: str, text: str,
              images: list[MediaItem] | None) -> ConfigExtraction:
-    user = prompts.extraction_user(cfg, source, text, tools.clock.now())
+    user = prompts.extraction_user(cfg, source, text, tools.clock.now(), _open_draft_text(tools, cfg))
     try:
         ext = tools.llm.complete(prompts.ONBOARD_SYSTEM, user, ConfigExtraction, images=images)
     except Exception:
@@ -205,7 +218,7 @@ def _owner_message(inbound: OwnerInbound, tools: Toolbox, item: InboundItem) -> 
 
     changes = build_changes(ext, cfg, source)
     if not changes:
-        unreadable = kind != "text" or ext == ConfigExtraction.unclear()
+        unreadable = kind != "text"
         if not unreadable:  # a genuine empty extraction: let M2's normal assistant answer
             audit(tools, item, "config_ignored", "", "no config changes",
                   "not a config message", flags)

@@ -100,17 +100,12 @@ def test_corrupt_config_json_reads_as_none(tmp_path):
     assert s.get_config() is None
 
 
-def test_load_or_seed_config_keeps_the_store_as_source_of_truth():
+def test_load_or_seed_config_seeds_then_store_owns_setup_fields():
     from backoffice.store.config_loader import load_or_seed_config
 
     s = SqliteStore(":memory:")
     seeded = load_or_seed_config(s)  # first start: yaml seeds the store
     assert seeded == load_cfg() and s.get_config() == seeded
 
-    # Once seeded, a bogus path is never read: the persisted config wins.
-    assert load_or_seed_config(s, "does-not-exist.yaml") == seeded
-
-    changed = seeded.model_copy(update={"appointment_minutes": 75})
-    s.save_config(changed)
-    assert load_or_seed_config(s, "does-not-exist.yaml") == changed
-    assert s.get_config().appointment_minutes == 75
+    s.save_config(seeded.model_copy(update={"appointment_minutes": 75}))
+    assert load_or_seed_config(s).appointment_minutes == 75  # setup field comes from the store

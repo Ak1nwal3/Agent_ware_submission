@@ -129,7 +129,10 @@ def test_unknown_stale_and_config_draft_ids():
     say(tb, f"{aid} 3")
     assert f"*#{aid} already rejected*" in say(tb, f"{aid} 1") and tb.mail.sent == []
     did = tb.store.add_approval(Approval(kind="config_draft", action_proposed="d", reason="r", created_at=NOW))
-    assert "not supported" in say(tb, f"{did} 1") and dec(tb, did) == "pending"
+    # config-draft ids route to onboarding; an invalid draft is refused and nothing changes
+    assert "couldn't apply" in say(tb, f"{did} 1") and tb.store.get_config() is None
+    assert tb.store.list_config_versions() == [] and tb.mail.sent == []
+
 
 
 @pytest.mark.parametrize("cmd,state", [("pause", True), ("PAUSE", True), (" Pause! ", True),

@@ -140,10 +140,11 @@ def build_toolbox():
     from .contracts.pipeline import Toolbox
     from .core.openai_client import OpenAILLM
     from .store.clock import SystemClock
-    from .store.config_loader import load_config
+    from .store.config_loader import load_or_seed_config
     from .tools.factory import build_owner_channel, build_tools
-    cfg = load_config()
-    store, clock = get_store(), SystemClock(cfg.timezone)
+    store = get_store()
+    cfg = load_or_seed_config(store)
+    clock = SystemClock(cfg.timezone)
     mail, cal, sheets = build_tools(cfg, store, clock)
     global _tools
     _tools = Toolbox(config=cfg, store=store, gmail=mail, calendar=cal, sheets=sheets,
