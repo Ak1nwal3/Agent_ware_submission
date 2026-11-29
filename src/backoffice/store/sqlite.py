@@ -195,3 +195,29 @@ class SqliteStore:
     def get_config_version(self, version_id: int) -> ConfigVersion | None:
         r = self._all("config_versions", ConfigVersion, "WHERE id=?", (version_id,))
         return r[0] if r else None
+
+    # -- proactive jobs (M4): row reads for chasing/reports
+    def get_client(self, client_id: int) -> Client | None:
+        r = self._all("clients", Client, "WHERE id=?", (client_id,))
+        return r[0] if r else None
+
+    def update_booking(self, b: Booking) -> None:
+        if b.id is None:
+            raise ValueError("update_booking needs a stored booking (id is None)")
+        self._update("bookings", b)  # update only: never inserts a row
+
+    def list_quotes(self, status: str | None = None) -> list[Quote]:
+        return [q for q in self._all("quotes", Quote) if status is None or q.status == status]
+
+    def list_documents(self) -> list[Document]:
+        return self._all("documents", Document)
+
+    def list_threads(self, status: str | None = None) -> list[Thread]:
+        return [t for t in self._all("threads", Thread) if status is None or t.status == status]
+
+    # -- job watermarks (same kv table as the pause flag)
+    def get_state(self, key: str) -> str | None:
+        return self._kv_get(key)  # None when missing; never raises
+
+    def set_state(self, key: str, value: str) -> None:
+        self._kv_set(key, value)

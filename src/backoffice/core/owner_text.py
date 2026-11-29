@@ -174,6 +174,51 @@ def booking_notice(cfg, svc, sender, slot, client_name) -> str:
             "Confirmation emailed. Nothing needed from you.")
 
 
+CAL = "\U0001F4C5"
+_REPORT_CAP = 1400  # WhatsApp message limit; reports are counts only, never customer text
+
+
+def today_agenda(cfg, day, rows, pending_count: int) -> str:
+    """Today's confirmed bookings (time, service, client email local part) + pending approvals count."""
+    lines = [f"{CAL} *Today* - {local(cfg, day).strftime('%a %d %b')}", ""]
+    if rows:
+        lines += [f"{local(cfg, s).strftime('%H:%M')} {esc(svc, 40)} - {esc(who, 40)}" for s, svc, who in rows]
+    else:
+        lines.append("No confirmed bookings.")
+    n = int(pending_count)
+    lines += ["", f"*Waiting for you:* {n} approval{'' if n == 1 else 's'}"]
+    return safe_text("\n".join(lines))
+
+
+def daily_summary(business, day_label, new_inputs: int, bookings: int, quotes_sent: int, documents: int,
+                  approvals, failures: int) -> str:
+    """Counts since the last summary; approvals are (id, short action). No customer text, no secrets."""
+    lines = [f"{CLIP} *Daily summary* - {esc(business, 60)} ({esc(day_label, 20)})", "",
+             f"New messages: {int(new_inputs)}", f"Bookings today: {int(bookings)}",
+             f"Quotes sent: {int(quotes_sent)}", f"Documents logged: {int(documents)}",
+             f"Failures: {int(failures)}", ""]
+    approvals = list(approvals or [])
+    if approvals:
+        lines.append(f"*Waiting for you:* {len(approvals)}")
+        lines += [f"#{a} {esc(t, 60)}" for a, t in approvals[:5]]
+        if len(approvals) > 5:
+            lines.append(f"...and {len(approvals) - 5} more")
+    else:
+        lines.append("*Waiting for you:* nothing")
+    return safe_text("\n".join(lines))[:_REPORT_CAP]
+
+
+def weekly_report(business, week: str, bookings: int, quotes_sent: int, quotes_won: int, documents: int,
+                  open_issues: int, failures: int) -> str:
+    """Week counts + open issues. Same numbers as the Sheets `report` row."""
+    lines = [f"{CLIP} *Weekly report* - {esc(business, 60)} ({esc(week, 12)})", "",
+             f"Bookings: {int(bookings)}", f"Quotes sent: {int(quotes_sent)}",
+             f"Quotes won: {int(quotes_won)}", f"Documents logged: {int(documents)}",
+             f"Open issues: {int(open_issues)}", f"Failures: {int(failures)}", "",
+             "Send *today* for today's bookings or *summary* for the daily counts."]
+    return safe_text("\n".join(lines))[:_REPORT_CAP]
+
+
 def paused(): return f"{PAUSE} *Paused*\nAll outgoing actions are stopped. Send *resume* to continue."
 def resumed(): return f"{PLAY} *Resumed*\nOutgoing actions are on again."
 def not_done(i, detail): return f"{NO} *#{i} not done*\n{esc(detail, 200)}\nStill pending. Try *{i} 2 your text* or *{i} 3*."

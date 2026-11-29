@@ -62,6 +62,9 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
     audit(tools, item, f"classified:{cls.type}", "", f"confidence {cls.confidence:.2f}", cls.reason or "classifier", flags)
 
     th0 = _thread(item, tools)
+    stopped = _stop_on_no(ctx, item, tools, cls, th0)
+    if stopped is not None:
+        return stopped
     if not ext.service and th0 is not None and th0.offered_slots and th0.offered_service:
         ext = ext.model_copy(update={"service": th0.offered_service})  # our stored value, not the email's
 
@@ -152,6 +155,48 @@ def _thread(item: InboundItem, tools: Toolbox):
         return tools.store.get_thread(item.thread_id) if item.thread_id else None
     except Exception:
         return None
+
+
+_STOP_TYPES = {"question", "unclear", "quote", "booking", "spam"}  # a refusal can carry these; a cancel/complaint cannot
+
+
+def _stop_on_no(ctx: A.Ctx, item: InboundItem, tools: Toolbox, cls: Classification,
+                th0: Thread | None) -> PipelineResult | None:
+    """Rule 7: a clear refusal in a chased thread stops it. No reply, no self-check (nothing is sent).
+    Outside a chase this returns None and normal handling continues (a false positive only stops chasing).
+    A decline must never swallow a real request: cancel/reschedule/complaint/refund/invoice/receipt keep
+    their normal path even when the classifier also set `declined`."""
+    if item.task == "triage" or not cls.declined or th0 is None or cls.type not in _STOP_TYPES:
+        return None
+    try:
+        quotes = tools.store.list_quotes()
+    except Exception:
+        if th0.follow_ups_sent <= 0:  # cannot verify chase context: keep normal handling
+            return None
+        quotes = []
+    chased = th0.follow_ups_sent > 0 or (th0.id is not None and any(
+        q.thread_id == th0.id and q.status == "sent" for q in quotes))
+    if not chased:
+        return None
+    why = "customer declined the follow-up / asked not to be contacted"
+    th0.client_said_no, th0.status, th0.last_activity = True, "stopped", tools.clock.now()
+    try:
+        tools.store.upsert_thread(th0)  # keep stopped even if a later row write fails
+    except Exception:
+        pass
+    for q in quotes:
+        if th0.id is not None and q.thread_id == th0.id and q.status == "sent":
+            try:
+                q.status = "declined"
+                tools.store.upsert_quote(q)
+            except Exception:
+                pass
+    audit(tools, item, "client_said_no", "", "thread stopped; no reply sent", why, ctx.flags)
+    result = A.act_stop(ctx)
+    audit(tools, item, f"outcome:{result.outcome}", "", result.detail, "stopped; nothing sent", ctx.flags)
+    decision = Decision(action="ignore", proposed="none", reason=why)
+    return PipelineResult(input_id=item.id, classification=cls, decision=decision, act=result,
+                          flags=ctx.flags, outbound=ctx.outbound, owner_alert=ctx.owner_alert)
 
 
 def _pending_for_thread(item: InboundItem, tools: Toolbox) -> int | None:

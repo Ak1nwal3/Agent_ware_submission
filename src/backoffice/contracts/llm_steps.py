@@ -27,6 +27,9 @@ class Classification(BaseModel):
     type: EmailType = "unclear"
     confidence: float = Field(0.0, ge=0, le=1)
     reason: str = ""
+    # M4 rule 7: the customer clearly refuses the offer or asks not to be contacted ("no thanks",
+    # "not interested", "stop emailing"). Only acted on in a chased thread/quote; default False.
+    declined: bool = False
 
     @classmethod
     def unclear(cls, reason: str = "invalid or missing LLM output") -> "Classification":

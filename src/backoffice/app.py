@@ -85,9 +85,21 @@ def resume(request: Request):
     return _switch(request, False)
 
 
+def _demo_badge() -> str:
+    """One line on /monitor when the demo clock is on. Never crashes (fakes may have no demo)."""
+    try:
+        demo = getattr(getattr(get_toolbox(), "clock", None), "demo", None)
+        if demo is not None and getattr(demo, "enabled", False):
+            return f'<p class="demo">Demo mode: 1 day = {float(demo.minutes_per_day):g} min</p>'
+    except Exception:
+        pass
+    return ""
+
+
 @app.get("/monitor", response_class=HTMLResponse, dependencies=[Depends(require_token)])
 def monitor():
     st, e = get_store(), html.escape
+    badge = _demo_badge()
     paused = st.is_paused()
     appr = "".join(f"<tr><td>{a.id}</td><td>{e(a.action_proposed)}</td><td>{e(a.reason)}</td></tr>"
                    for a in st.list_approvals("pending")) or "<tr><td colspan=3>none</td></tr>"
@@ -99,6 +111,7 @@ def monitor():
     return (f'<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=5><title>Monitor</title>'
             f'<h1>Back-office agent: {"PAUSED" if paused else "running"}</h1>'
             f'<form method=post action=/{btn}><button>{btn.title()}</button></form>'
+            f'{badge}'
             f'<h2>Pending approvals</h2><table border=1><tr><th>id<th>action<th>why</tr>{appr}</table>'
             f'<h2>Queued owner messages (24h window)</h2><p>window closed: delivered when the owner next messages</p><ul>{q}</ul>'
             f'<h2>Recent audit</h2><table border=1><tr><th>time<th>decision<th>tool<th>result<th>why<th>flags</tr>{rows}</table>')
@@ -144,12 +157,31 @@ def build_toolbox():
     from .tools.factory import build_owner_channel, build_tools
     store = get_store()
     cfg = load_or_seed_config(store)
-    clock = SystemClock(cfg.timezone)
+    # DEMO_MODE=1|true|yes overrides demo_mode.enabled at startup (config stays the default).
+    demo = cfg.demo_mode
+    if os.environ.get("DEMO_MODE", "").strip().lower() in ("1", "true", "yes"):
+        demo = cfg.demo_mode.model_copy(update={"enabled": True})
+    clock = SystemClock(cfg.timezone, demo)
     mail, cal, sheets = build_tools(cfg, store, clock)
     global _tools
     _tools = Toolbox(config=cfg, store=store, gmail=mail, calendar=cal, sheets=sheets,
                    owner=build_owner_channel(cfg, store, clock), llm=OpenAILLM(), clock=clock)
     return _tools
+
+
+def _audit_startup(tools) -> None:
+    """Best-effort audit row so the demo mode state is visible on /monitor and in traces."""
+    try:
+        from .contracts.pipeline import InboundItem
+        from .core.audit import audit
+        now = tools.clock.now()
+        demo = getattr(getattr(tools, "clock", None), "demo", None)
+        on = bool(getattr(demo, "enabled", False))
+        audit(tools, InboundItem(id=f"startup:{now.isoformat()}", source="scheduler",
+                                sender="scheduler", subject="startup", received_at=now),
+              "demo_mode_on" if on else "demo_mode_off", "", "on" if on else "off", "M4 demo clock")
+    except Exception:
+        pass  # a startup audit failure must never stop the app
 
 
 def main(argv=None):
@@ -160,10 +192,13 @@ def main(argv=None):
     args = ap.parse_args(argv)
     from traces.writer import dump_trace
 
-    from .scheduler.poll import poll_once, run_loop
+    from .scheduler.poll import run_loop, run_once
     tools = build_toolbox()
+    _audit_startup(tools)
     if args.once:
-        print(f"processed {poll_once(tools)} message(s)")
+        processed, jobs = run_once(tools)
+        print(f"processed {processed} message(s)")
+        print(f"{len(jobs)} proactive job(s) acted" + (f": {', '.join(jobs)}" if jobs else ""))
         print("trace:", dump_trace(tools.store))
         return
     import threading

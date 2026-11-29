@@ -35,6 +35,10 @@ class Ctx:
     def call(self, name: str, fn: Callable[[], Any], args: dict, reason: str) -> Any:
         try:
             res = fn()
+        except ActionBlocked as b:  # a guard decision, not a tool failure: keep failure counts honest
+            audit(self.tools, self.item, "tool_blocked", name, f"{type(b).__name__}: {b}",
+                  f"{reason} (blocked: {b.reason})", self.flags)
+            raise
         except Exception as e:
             audit(self.tools, self.item, "tool_error", name, f"{type(e).__name__}: {e}", reason, self.flags)
             raise
@@ -201,6 +205,12 @@ def act_holding_reply(ctx: Ctx, subject: str, body: str) -> None:
 def act_ignore(ctx: Ctx) -> ActResult:
     _label(ctx, "backoffice/spam")
     return ActResult(outcome="ignored", detail="spam labelled, no reply")
+
+
+def act_stop(ctx: Ctx) -> ActResult:
+    """Rule 7 stop-on-no: mark the mail read, send nothing, no label."""
+    _mark_read(ctx)
+    return ActResult(outcome="ignored", detail="client said no; no reply sent")
 
 
 def act_triage(ctx: Ctx, summary: str) -> ActResult:
