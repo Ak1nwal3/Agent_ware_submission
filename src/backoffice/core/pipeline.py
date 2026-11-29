@@ -1,6 +1,8 @@
 """process_input: classify -> decide (gate) -> self-check -> act or ask. Never raises (rule 11)."""
 from __future__ import annotations
 
+import re
+
 from backoffice.contracts.db import Client, Thread
 from backoffice.contracts.llm_steps import ActResult, Classification, Decision, Extraction, SelfCheckResult
 from backoffice.contracts.pipeline import InboundItem, PipelineResult, Toolbox
@@ -10,7 +12,8 @@ from .audit import audit  # noqa: F401  (re-exported)
 from .classify import classify_and_extract
 from .decide import decide
 from .safety import inspect_untrusted, redact_secrets
-from .scheduling import choose_slot, render_booking_email, render_clarify_email
+from .scheduling import (choose_slot, is_day_only, local, render_booking_email, render_clarify_email,
+                         render_holding_email, render_offer_question)
 from .selfcheck import self_check
 
 
@@ -24,7 +27,8 @@ def process_input(item: InboundItem, tools: Toolbox) -> PipelineResult:
         try:
             audit(tools, item, "failed", "", reason, redact_secrets(str(e))[:200])
             ctx = A.Ctx(item, tools)
-            ctx.alert(f"Input {item.id} from {item.sender} failed in the pipeline ({type(e).__name__}); nothing was sent.")
+            ctx.alert(f"Input {item.id} from {ctx.who} failed in the pipeline ({type(e).__name__}); nothing was sent.",
+                      "Something failed")
             res.outbound, res.owner_alert = ctx.outbound, ctx.owner_alert
         except Exception:
             pass
@@ -39,7 +43,12 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
     if redact_secrets(clean) != clean:
         flags.append("secret_redacted")
     ctx = A.Ctx(item, tools, flags=flags)
-    audit(tools, item, "input_received", "", f"{len(clean)} chars after cleaning", "untrusted text inspected", flags)
+    history, hflags, hfail = _history(item, tools)
+    flags.extend(f for f in hflags if f not in flags)
+    audit(tools, item, "input_received", "", f"{len(clean)} chars after cleaning; history: {len(history)} msgs",
+          "untrusted text inspected", flags)
+    if hfail:
+        audit(tools, item, "history_unavailable", "gmail.get_thread", hfail, "continuing without history", flags)
 
     client_id = 0
     if item.sender:
@@ -49,16 +58,27 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
             pass
     ctx.client_id = client_id
 
-    cls, ext = classify_and_extract(item, clean, tools, subj)
+    cls, ext = classify_and_extract(item, clean, tools, subj, history)
     audit(tools, item, f"classified:{cls.type}", "", f"confidence {cls.confidence:.2f}", cls.reason or "classifier", flags)
 
+    th0 = _thread(item, tools)
+    if not ext.service and th0 is not None and th0.offered_slots and th0.offered_service:
+        ext = ext.model_copy(update={"service": th0.offered_service})  # our stored value, not the email's
+
     decision = decide(cls, ext, flags, tools, item)
+    pend = _pending_for_thread(item, tools) if item.task != "triage" else None
+    if pend is not None and (decision.proposed == "confirm_booking" or decision.action == "clarify"):
+        # the thread already waits on the owner: no customer email, no event; the owner sees the follow-up
+        why = f"follow-up in a thread already waiting on your approval #{pend}"
+        decision = Decision(action="ask_owner", proposed="confirm_booking", reason=why, needs_owner_because=why,
+                            flags=decision.flags)
     ctx.flags = flags = list(dict.fromkeys([*flags, *decision.flags]))
     audit(tools, item, f"decided:{decision.action}/{decision.proposed}", "", decision.needs_owner_because or "",
           decision.reason or "decision", flags)
 
     check: SelfCheckResult | None = None
-    slot = svc = None
+    slot = svc = picked = None
+    offer: list = []
     subject = body = ""
     items: list = []
     if item.task == "triage":
@@ -69,10 +89,20 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
         slot = choose_slot(cfg, tools.calendar, ext, tools.clock.now()) if svc else None
         if svc is None:
             decision = Decision.unclear("service lookup failed")
+        elif slot is None and ext.requested_start is not None and not is_day_only(cfg, ext.requested_start):
+            q, offer = render_offer_question(cfg, tools.calendar, svc, local(cfg, ext.requested_start), tools.clock.now())
+            decision = Decision(action="clarify", proposed="clarify", reason="requested time taken", clarifying_question=q,
+                                flags=decision.flags)
         elif slot is None:
             decision = Decision(action="clarify", proposed="clarify", reason="no free slot",
                                 clarifying_question="Sorry, we have no free slot that day. Which other day suits you?",
                                 flags=decision.flags)
+        elif _is_pick(item, tools, svc, ext, slot):
+            picked, why = slot[0], "customer picked an offered slot"
+            audit(tools, item, "slot_pick_matched", "", slot[0].isoformat(), why, flags)
+            decision = Decision(action="ask_owner", proposed="confirm_booking", reason=why, needs_owner_because=why,
+                                flags=decision.flags)
+            slot = None
         else:
             subject, body, items = render_booking_email(cfg, svc, slot[0], slot[1], ext.client_name)
     if decision.action == "clarify":
@@ -92,19 +122,22 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
     if decision.action == "act" and svc and slot:
         result = A.act_booking(ctx, svc, slot, subject, body, ext.client_name)
     elif decision.action == "act" and item.task == "triage":
-        result = A.act_triage(ctx, redact_secrets(ext.summary or clean[:500]))
+        result = A.act_triage(ctx, ext.summary or clean[:500])
     elif decision.action == "clarify":
         result = A.act_clarify(ctx, subject, body)
     elif decision.action == "ignore":
         result = A.act_ignore(ctx)
     else:
-        result = A.act_ask_owner(ctx, decision, cls, ext)
+        if decision.action == "ask_owner" and decision.proposed == "holding_reply":
+            _holding(ctx, item, tools, ext, client_id)
+        result = A.act_ask_owner(ctx, decision, cls, ext, subj, clean, picked=picked)
     audit(tools, item, f"outcome:{result.outcome}", "", result.detail, result.detail or "final outcome", flags)
 
     if item.thread_id:
         try:
             th = tools.store.get_thread(item.thread_id) or Thread(gmail_thread_id=item.thread_id, last_activity=tools.clock.now())
             th.client_id, th.type, th.last_activity = client_id or th.client_id, cls.type, tools.clock.now()
+            th.offered_slots, th.offered_service = (offer, svc.name) if result.outcome == "clarified" and offer and svc else ([], "")
             th.status = {"acted": "done", "clarified": "waiting_client", "asked_owner": "waiting_owner"}.get(result.outcome, th.status)
             tools.store.upsert_thread(th)
         except Exception:
@@ -112,3 +145,86 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
     return PipelineResult(input_id=item.id, classification=cls, extraction=ext, decision=decision, self_check=check,
                           act=result, flags=flags, outbound=ctx.outbound, approval_id=result.approval_id,
                           owner_alert=ctx.owner_alert)
+
+
+def _thread(item: InboundItem, tools: Toolbox):
+    try:
+        return tools.store.get_thread(item.thread_id) if item.thread_id else None
+    except Exception:
+        return None
+
+
+def _pending_for_thread(item: InboundItem, tools: Toolbox) -> int | None:
+    """Id of a pending action approval for this thread, if any (fail open to the normal path is unsafe: fail to owner)."""
+    if not item.thread_id:
+        return None
+    try:
+        for a in tools.store.list_approvals("pending"):
+            if a.kind == "action" and a.payload.get("thread_id") == item.thread_id:
+                return a.id
+    except Exception:
+        return 0
+    return None
+
+
+def _is_pick(item: InboundItem, tools: Toolbox, svc, ext: Extraction, slot) -> bool:
+    """The offer lives in OUR Thread row (rule 3): the email only supplies a time we compare with it."""
+    cfg = tools.config
+    if not item.thread_id or ext.requested_start is None or is_day_only(cfg, ext.requested_start):
+        return False
+    try:
+        th = tools.store.get_thread(item.thread_id)
+    except Exception:
+        return False
+    if th is None or not th.offered_slots or not th.offered_service:
+        return False
+    osvc = cfg.find_service(th.offered_service)
+    if osvc is None or osvc.name != svc.name:
+        return False
+    key = local(cfg, slot[0]).strftime("%Y%m%d%H%M")
+    return any(local(cfg, o).strftime("%Y%m%d%H%M") == key for o in th.offered_slots)
+
+
+def _holding(ctx: A.Ctx, item: InboundItem, tools: Toolbox, ext: Extraction, client_id: int) -> None:
+    """One fixed holding reply per thread; failure never blocks the approval and owner alert."""
+    try:
+        th = tools.store.get_thread(item.thread_id) if item.thread_id else None
+        if th is not None and th.status == "waiting_owner":
+            ctx.holding_note = "already"
+            return
+        subject, body = render_holding_email(tools.config, ext.client_name)
+        chk = self_check(item, tools, to=item.sender, body=body, line_items=(), slot=None)
+        audit(tools, item, "self_check:" + ("pass" if chk.passed else "fail"), "",
+              chk.model_dump_json(), "; ".join(chk.issues) or "holding reply checked", ctx.flags)
+        if not chk.passed:
+            ctx.holding_note = "failed: self-check failed"
+            return
+        A.act_holding_reply(ctx, subject, body)
+    except Exception as e:
+        ctx.holding_note = f"failed: error ({type(e).__name__})"
+
+
+_MAX_MSGS, _MAX_EACH, _MAX_TOTAL = 5, 600, 2500
+
+
+def _history(item: InboundItem, tools: Toolbox) -> tuple[list[dict], list[str], str]:
+    """Earlier messages of the thread as capped, redacted DATA. Any failure means no history, never a block."""
+    if not item.thread_id:
+        return [], [], ""
+    try:
+        msgs = tools.gmail.get_thread(item.thread_id, 6)
+    except Exception as e:
+        return [], [], type(e).__name__
+    me = (item.sender or "").lower()
+    rows, flags = [], []
+    for m in msgs:
+        if m.id == item.id or not (m.from_me or (m.sender or "").lower() == me):
+            continue  # the current message, and CC'd third parties, are not context
+        text, f = inspect_untrusted(m.body_html or m.body_text)
+        flags += f
+        rows.append({"role": "business" if m.from_me else "customer", "sent_at": m.received_at.isoformat(),
+                     "text": re.sub(r"\[[A-Za-z]*$", "", redact_secrets(text)[:_MAX_EACH])})
+    rows = rows[-_MAX_MSGS:]
+    while rows and sum(len(r["text"]) for r in rows) > _MAX_TOTAL:
+        rows.pop(0)
+    return rows, flags, ""

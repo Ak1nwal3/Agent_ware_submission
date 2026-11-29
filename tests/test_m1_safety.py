@@ -199,5 +199,11 @@ def test_openai_404_no_retry_asks_owner_with_cause_and_no_leak(monkeypatch):
     rows = tb.store.audit_rows("m1")
     assert any("llm_error: NotFoundError" in f"{x.decision} {x.reason} {x.result}" for x in rows)
     assert any("llm_error: NotFoundError" in a for a in tb.owner_fake.alerts)
-    blob = " ".join(f"{x.input} {x.decision} {x.result} {x.reason}" for x in rows) + " ".join(tb.owner_fake.alerts)
-    assert "sk-livekey" not in blob and "BODYMARKER-REQUEST-TEXT book me" not in blob
+    audit_blob = " ".join(f"{x.input} {x.decision} {x.result} {x.reason}" for x in rows)
+    alerts = " ".join(tb.owner_fake.alerts)
+    assert "sk-livekey" not in audit_blob + alerts and "model sk-" not in alerts  # key / exception text never leak
+    assert "BODYMARKER-REQUEST-TEXT book me" not in audit_blob  # the audit log never holds the body
+    # m2b plan: the owner may see the email as ONE quoted snippet of at most 140 chars, never anywhere else
+    snip = [ln for ln in alerts.splitlines() if ln.startswith('_"')]
+    assert len(snip) == 1 and len(snip[0]) <= 140 + 4
+    assert alerts.replace(snip[0], "").count("BODYMARKER-REQUEST-TEXT") == 0

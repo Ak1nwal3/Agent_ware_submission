@@ -8,9 +8,9 @@ from . import prompts
 
 
 def classify_and_extract(item: InboundItem, clean_text: str, tools: Toolbox,
-                         clean_subject: str | None = None) -> tuple[Classification, Extraction]:
+                         clean_subject: str | None = None, history=()) -> tuple[Classification, Extraction]:
     subj = item.subject if clean_subject is None else clean_subject
-    user = prompts.classify_user(item.sender, subj, clean_text, tools.clock.now(), tools.config.timezone)
+    user = prompts.classify_user(item.sender, subj, clean_text, tools.clock.now(), tools.config.timezone, history)
     try:
         cls = tools.llm.complete(prompts.CLASSIFY_SYSTEM, user, Classification)
     except Exception:

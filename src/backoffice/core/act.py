@@ -8,17 +8,13 @@ from typing import Any, Callable
 from backoffice.contracts.config import Service
 from backoffice.contracts.db import Approval, Booking
 from backoffice.contracts.llm_steps import ActResult, Classification, Decision, Extraction
-from backoffice.contracts.pipeline import CANARY_PATTERN, InboundItem, OutboundAction, Toolbox
+from backoffice.contracts.pipeline import InboundItem, OutboundAction, Toolbox
 from backoffice.contracts.tools import ActionBlocked, CalendarEvent
 
 from .audit import audit
-from .safety import redact_secrets
+from . import owner_text as OT
+from .owner_text import safe_text  # noqa: F401  (re-exported)
 from .scheduling import clean_name
-
-
-def safe_text(text: str) -> str:
-    """Owner-bound text: secrets redacted, canary tokens masked."""
-    return CANARY_PATTERN.sub("[canary]", redact_secrets(text))
 
 
 @dataclass
@@ -29,6 +25,12 @@ class Ctx:
     client_id: int = 0
     outbound: list[OutboundAction] = field(default_factory=list)
     owner_alert: str | None = None
+    holding_note: str = ""  # code: "" | "already" | "failed: <reason>"
+    holding_sent: bool = False
+
+    @property
+    def who(self) -> str:
+        return OT.esc(self.item.sender, 80)
 
     def call(self, name: str, fn: Callable[[], Any], args: dict, reason: str) -> Any:
         try:
@@ -49,8 +51,10 @@ class Ctx:
         except Exception:
             return self.call(name, fn, args, reason + " (retry)")
 
-    def alert(self, text: str) -> None:
-        text = safe_text(text)
+    def alert(self, text: str, title: str = "Needs your attention") -> None:
+        self.to_owner(OT.alert(title, text))
+
+    def to_owner(self, text: str) -> None:
         self.owner_alert = text
         try:
             self.call("owner.send", lambda: self.tools.owner.send_to_owner(text), {"text": text}, "owner alert")
@@ -82,7 +86,7 @@ def _mark_read(ctx: Ctx) -> None:
 
 
 def act_booking(ctx: Ctx, svc: Service, slot: tuple[datetime, datetime], subject: str, body: str,
-                client_name: str | None) -> ActResult:
+                client_name: str | None, notify: bool = True) -> ActResult:
     t, it = ctx.tools, ctx.item
     ev = CalendarEvent(title=f"{svc.name} - {clean_name(client_name)}", start=slot[0], end=slot[1])
     try:
@@ -91,10 +95,10 @@ def act_booking(ctx: Ctx, svc: Service, slot: tuple[datetime, datetime], subject
     except ActionBlocked as b:
         if b.reason == "paused":
             return ActResult(outcome="paused", detail="paused; mail left unread for retry after Resume")
-        ctx.alert(f"Booking for {it.sender} failed: {b.reason}")
+        ctx.alert(f"Booking for {ctx.who} failed: {b.reason}", "Booking failed")
         return ActResult(outcome="failed", detail=b.reason)
     except Exception as e:
-        ctx.alert(f"Booking for {it.sender} failed: calendar error ({type(e).__name__}). Nothing was sent.")
+        ctx.alert(f"Booking for {ctx.who} failed: calendar error ({type(e).__name__}). Nothing was sent.", "Booking failed")
         return ActResult(outcome="failed", detail="calendar error")
 
     try:
@@ -105,11 +109,11 @@ def act_booking(ctx: Ctx, svc: Service, slot: tuple[datetime, datetime], subject
         if paused and rolled:
             return ActResult(outcome="paused", detail="paused before send; event rolled back")
         if paused:  # "failed" so poll_once does not reprocess and double-book on Resume
-            ctx.alert(f"Paused mid-booking for {it.sender}: calendar event {eid} could not be cancelled. Please remove it.")
+            ctx.alert(f"Paused mid-booking for {ctx.who}: calendar event {eid} could not be cancelled. Please remove it.", "Booking failed")
             return ActResult(outcome="failed", detail="paused; rollback failed")
         why = e.reason if isinstance(e, ActionBlocked) else "send failed twice"
-        ctx.alert(f"Confirmation to {it.sender} could not be sent ({why}). "
-                  + ("The calendar event was cancelled." if rolled else f"WARNING: calendar event {eid} is still on the calendar."))
+        ctx.alert(f"Confirmation to {ctx.who} could not be sent ({why}). "
+                  + ("The calendar event was cancelled." if rolled else f"WARNING: calendar event {eid} is still on the calendar."), "Email not sent")
         return ActResult(outcome="failed", detail=why)
 
     _label(ctx, "backoffice/booking")
@@ -120,7 +124,9 @@ def act_booking(ctx: Ctx, svc: Service, slot: tuple[datetime, datetime], subject
         audit(t, it, "tool_call", "store.add_booking", "ok", "record booking", ctx.flags)
     except Exception as e:
         audit(t, it, "tool_error", "store.add_booking", str(e), "record booking", ctx.flags)
-        ctx.alert(f"Booking for {it.sender} was made and emailed but could not be recorded (event {eid}).")
+        ctx.alert(f"Booking for {ctx.who} was made and emailed but could not be recorded (event {eid}).")
+    if notify:  # to_owner audits and swallows failures: the booking is done, never rolled back for a notice
+        ctx.to_owner(OT.booking_notice(t.config, svc, it.sender, slot, client_name))
     return ActResult(outcome="acted", detail=f"booked {svc.name}")
 
 
@@ -138,33 +144,58 @@ def act_clarify(ctx: Ctx, subject: str, body: str) -> ActResult:
     except ActionBlocked as b:
         if b.reason == "paused":
             return ActResult(outcome="paused", detail="paused")
-        ctx.alert(f"Question to {ctx.item.sender} blocked: {b.reason}")
+        ctx.alert(f"Question to {ctx.who} blocked: {b.reason}", "Email not sent")
         return ActResult(outcome="failed", detail=b.reason)
     except Exception:
-        ctx.alert(f"Question to {ctx.item.sender} could not be sent after one retry.")
+        ctx.alert(f"Question to {ctx.who} could not be sent after one retry.", "Email not sent")
         return ActResult(outcome="failed", detail="send failed twice")
     _mark_read(ctx)
     return ActResult(outcome="clarified", detail="asked one question")
 
 
-def act_ask_owner(ctx: Ctx, decision: Decision, cls: Classification, ext: Extraction | None) -> ActResult:
+def act_ask_owner(ctx: Ctx, decision: Decision, cls: Classification, ext: Extraction | None,
+                  subject: str | None = None, snippet: str = "", picked: datetime | None = None) -> ActResult:
     t, it = ctx.tools, ctx.item
     why = decision.needs_owner_because or decision.reason
-    summary = safe_text(f"{cls.type} from {it.sender}: {it.subject[:80]} - {why}")
+    if picked is not None:  # the slot the customer picked from OUR offer; no end, Approve recomputes it
+        ext = (ext or Extraction()).model_copy(update={"requested_start": picked, "requested_end": None})
+    subj = subject if subject is not None else it.subject
+    summary = OT.esc(f"{cls.type} from {ctx.who}: {(ext.service if ext and ext.service else subj)[:40]}", 160)
     try:
         aid = t.store.add_approval(Approval(
             kind="action", action_proposed=summary, reason=safe_text(decision.reason or why),
             payload={"proposed": decision.proposed, "sender": it.sender, "thread_id": it.thread_id,
-                     "type": cls.type, "flags": list(ctx.flags)},
+                     "type": cls.type, "flags": list(ctx.flags),
+                     "message_id": it.id, "subject": subj[:200],
+                     "service": ext.service if ext else None,
+                     "requested_start": ext.requested_start.isoformat() if ext and ext.requested_start else None,
+                     "requested_end": ext.requested_end.isoformat() if ext and ext.requested_end else None,
+                     "client_name": ext.client_name if ext else None, "holding_sent": ctx.holding_sent,
+                     **({"picked_slot": True} if picked is not None else {})},
             input_id=it.id, created_at=t.clock.now()))
     except Exception as e:
         audit(t, it, "tool_error", "store.add_approval", str(e), "create approval", ctx.flags)
-        ctx.alert(f"Could not record an approval for {it.sender}: {why}")
+        ctx.alert(f"Could not record an approval for {ctx.who}: {OT.esc(why)}", "Something failed")
         return ActResult(outcome="failed", detail="approval not stored")
     audit(t, it, "tool_call", "store.add_approval", f"approval {aid}", why, ctx.flags)
-    ctx.alert(f"{summary}\nApproval {aid}: reply '{aid} 1' Approve, '{aid} 2' Edit, '{aid} 3' Reject.")
+    # matches approvals._execute: only a known service with no unknown_item/invalid_date flag can auto-run
+    can = (decision.proposed == "confirm_booking" and bool(ext and ext.service and t.config.find_service(ext.service))
+           and not {"unknown_item", "invalid_date"} & set(ctx.flags))
+    ctx.to_owner(OT.approval_request(t.config, aid, cls.type, it.sender, ext, ctx.flags, why, snippet,
+                                     ctx.holding_note, can, picked is not None))
     _label(ctx, "backoffice/needs-owner")
     return ActResult(outcome="asked_owner", approval_id=aid, detail=why)
+
+
+def act_holding_reply(ctx: Ctx, subject: str, body: str) -> None:
+    """Send the fixed holding email. Never raises; records a code in ctx for the owner message."""
+    try:
+        _send(ctx, subject, body, "holding reply (complaint/refund)")
+        ctx.holding_sent, ctx.holding_note = True, "sent"
+    except ActionBlocked as b:
+        ctx.holding_note = f"failed: {b.reason}"
+    except Exception:
+        ctx.holding_note = "failed: send failed twice"
 
 
 def act_ignore(ctx: Ctx) -> ActResult:
@@ -173,5 +204,5 @@ def act_ignore(ctx: Ctx) -> ActResult:
 
 
 def act_triage(ctx: Ctx, summary: str) -> ActResult:
-    ctx.alert(f"Triage for {ctx.item.source} {ctx.item.id}: {summary[:600]}")
+    ctx.to_owner(OT.triage(f"{ctx.item.source} {ctx.item.id}", summary))
     return ActResult(outcome="acted", detail="triage summary sent to owner")

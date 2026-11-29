@@ -1,6 +1,8 @@
 """M1-only owner channel: prints alerts. M2 replaces it with Twilio."""
 from __future__ import annotations
 
+import sys
+
 from ..contracts.tools import SendResult
 
 
@@ -9,7 +11,9 @@ class ConsoleOwnerChannel:
         self._cfg = cfg
 
     def send_to_owner(self, text: str) -> SendResult:
-        print(f"[OWNER ALERT] {text}", flush=True)
+        line = f"[OWNER ALERT] {text}"
+        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+        print(line.encode(enc, errors="replace").decode(enc), flush=True)  # emoji must not crash cp1252 consoles
         return SendResult(status="sent")
 
     def verify_signature(self, url, form, signature) -> bool:

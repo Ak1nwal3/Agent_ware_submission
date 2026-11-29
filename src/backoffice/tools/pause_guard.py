@@ -20,6 +20,9 @@ class GuardedMail(_Paused):
     def list_unread(self, max_results: int = 20):
         return self._i.list_unread(max_results)
 
+    def get_thread(self, thread_id, limit: int = 6):
+        return self._i.get_thread(thread_id, limit)  # read only: no pause check
+
     def send(self, to, subject, body, thread_id=None) -> str:
         check_send(self._store, self._cfg, self._clock, body)
         mid = self._i.send(to, subject, body, thread_id)

@@ -39,3 +39,39 @@ def test_roundtrips_and_reopen(tmp_path):
     assert len(s2.list_config_versions()) == 1
     s2.set_paused(False)
     assert not SqliteStore(p).is_paused()  # no caching across handles
+
+
+# ---- M2
+def test_m2_approvals_queue_window_roundtrip_cross_thread(tmp_path):
+    import threading
+    from datetime import datetime, timezone
+    from backoffice.contracts.db import Approval, OwnerQueuedMessage
+    from backoffice.store.sqlite import SqliteStore
+    st = SqliteStore(str(tmp_path / "t.db"))
+    now = datetime(2026, 11, 30, 8, tzinfo=timezone.utc)
+    aid = st.add_approval(Approval(action_proposed="a", reason="r", payload={"k": 1}, created_at=now))
+    errs = []
+
+    def work():
+        try:
+            st.decide_approval(aid, "approved", now)
+            st.queue_owner_message(OwnerQueuedMessage(body="b", created_at=now))
+        except Exception as e:  # pragma: no cover
+            errs.append(e)
+    t = threading.Thread(target=work)
+    t.start()
+    t.join()
+    assert not errs and st.get_approval(aid).decision == "approved" and st.list_approvals("pending") == []
+    ids = [st.queue_owner_message(OwnerQueuedMessage(body=x, created_at=now)) for x in "xy"]
+    assert [m.body for m in st.pending_owner_messages()] == ["b", "x", "y"]
+    st.mark_owner_message_delivered(ids[0], now)
+    assert [m.body for m in st.pending_owner_messages()] == ["b", "y"]
+    assert st.last_owner_message_at() is None
+    st.set_last_owner_message_at(now)
+    assert st.last_owner_message_at() == now
+
+
+def test_owner_whatsapp_env_override(monkeypatch):
+    from backoffice.store.config_loader import load_config
+    monkeypatch.setenv("OWNER_WHATSAPP", "whatsapp:+2348111111111")
+    assert load_config().trust.owner_whatsapp == "whatsapp:+2348111111111"

@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import os
+
+from ..channels.console_owner import ConsoleOwnerChannel
+from ..channels.twilio_whatsapp import TwilioOwnerChannel
 from .calendar import GoogleCalendarClient
 from .gmail import GmailClient
 from .pause_guard import GuardedCalendar, GuardedMail, GuardedSheets
@@ -10,3 +14,9 @@ def build_tools(cfg, store, clock):
     return (GuardedMail(GmailClient(), store, cfg, clock),
             GuardedCalendar(GoogleCalendarClient(cfg), store),
             GuardedSheets(NullSheets(), store))
+
+
+def build_owner_channel(cfg, store, clock):
+    if os.environ.get("TWILIO_ACCOUNT_SID") and os.environ.get("TWILIO_AUTH_TOKEN"):
+        return TwilioOwnerChannel.from_env(cfg, store, clock)
+    return ConsoleOwnerChannel(cfg)

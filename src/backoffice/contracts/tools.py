@@ -26,6 +26,7 @@ class MailMessage(BaseModel):
     body_html: str = ""
     attachments: list[Attachment] = []
     received_at: datetime
+    from_me: bool = False  # sent by the business mailbox (set by get_thread)
 
 
 # Allow-list only: no TRASH/SPAM/INBOX-removal or delete-like label can be expressed (rule 4).
@@ -53,6 +54,9 @@ class MailClient(Protocol):
     def add_label(self, message_id: str, label: MailLabel) -> None: ...
     def mark_read(self, message_id: str) -> None: ...
     def create_draft(self, to: str, subject: str, body: str) -> str: ...
+    def get_thread(self, thread_id: str, limit: int = 6) -> list[MailMessage]: ...
+    # Read-only. LAST `limit` messages of the thread, oldest first, including our own sent mail (from_me=True).
+    # Content is untrusted DATA (rule 3). No pause check needed; errors propagate (core treats them as no history).
 
 
 class CalendarEvent(BaseModel):

@@ -10,10 +10,10 @@ from backoffice.contracts.gates import gate
 from backoffice.contracts.llm_steps import Classification, Decision, Extraction, Flag
 from backoffice.contracts.pipeline import InboundItem, Toolbox
 
-from .scheduling import duration_min, in_hours, local
+from .scheduling import duration_min, in_hours, is_day_only, local, render_time_question
 
 _VALID_FLAGS = set(get_args(Flag))
-_BAD_DATE = re.compile(r"invalid|impossible|date|end before|before start|past", re.I)
+_BAD_DATE = re.compile(r"invalid|impossible|end before|before start|past", re.I)
 
 
 def _edit(a: str, b: str) -> int:
@@ -72,12 +72,16 @@ def decide(classification: Classification, extraction: Extraction, flags: list[s
     st, en = extraction.requested_start, extraction.requested_end
     if any(_BAD_DATE.search(i) for i in extraction.issues) or (st and en and en <= st):
         fl.append("invalid_date")
-    if st is not None and svc is not None:
+    need_time = False  # day without a time, or a time outside hours: ask, never flag (gate() would send it to the owner)
+    if st is not None:
         s = local(cfg, st)
-        if s <= now or not in_hours(cfg, s, s + timedelta(minutes=duration_min(cfg, svc))):
-            fl.append("invalid_date")  # past, or outside opening hours
-    elif st is not None and s_past(cfg, st, now):
-        fl.append("invalid_date")
+        day_only = is_day_only(cfg, st)  # convention: 00:00 (local or Z) = no time of day given
+        if day_only:
+            s = s.replace(hour=0, minute=0, second=0, microsecond=0)
+        if s.date() < local(cfg, now).date() or (not day_only and s <= now):
+            fl.append("invalid_date")
+        elif svc is not None and (day_only or not in_hours(cfg, s, s + timedelta(minutes=duration_min(cfg, svc)))):
+            need_time = True
     if {"unknown_item", "invalid_date", "price_mismatch", "impersonation"} & set(fl):
         return mk("ask_owner", "confirm_booking", "booking request needs the owner", needs_owner_because="flagged request")
     if "extraction unavailable" in extraction.issues:  # invalid extraction: nothing goes to the customer
@@ -85,11 +89,11 @@ def decide(classification: Classification, extraction: Extraction, flags: list[s
         return mk("ask_owner", "none", why, needs_owner_because=why)
     if svc is None:
         return mk("clarify", "clarify", "service missing", clarifying_question="Which service would you like to book?")
+    if need_time:
+        q = render_time_question(cfg, tools.calendar, svc, local(cfg, st).replace(hour=0, minute=0, second=0, microsecond=0) if is_day_only(cfg, st) else local(cfg, st), now)
+        return mk("clarify", "clarify", "time missing or outside hours", clarifying_question=q)
     if st is None:
         return mk("clarify", "clarify", "time missing",
                   clarifying_question=f"What day and time would you like for your {svc.name}?")
     return mk("act", "confirm_booking", "known service, valid time")
 
-
-def s_past(cfg, st, now) -> bool:
-    return local(cfg, st) <= now

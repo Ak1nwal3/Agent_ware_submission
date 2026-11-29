@@ -51,9 +51,11 @@ class FakeLLM:
     def __init__(self, script: dict | None = None, mode: str = "ok", invalid_for: set | None = None):
         self.script = {SelfCheckResult: SelfCheckResult(tone_polite=True), **(script or {})}
         self.mode, self.invalid_for, self.seen = mode, invalid_for or set(), []
+        self.systems: list[str] = []  # system prompts, so tests can prove history never lands there
 
     def complete(self, system, user, schema, images=None):
         self.seen.append((schema, user))
+        self.systems.append(system)
         if self.mode == "invalid" or schema in self.invalid_for or schema not in self.script:
             return schema.unclear()
         return self.script[schema].model_copy(deep=True)
@@ -67,9 +69,16 @@ class FakeMail:
         self.calls, self.inbox, self.read, self.sticky = calls, [], set(), False
         self.fail_next_send = 0
         self.sent: list[dict] = []
+        self.threads: dict[str, list[MailMessage]] = {}  # thread_id -> messages, oldest first (set from_me yourself)
+        self.thread_error: Exception | None = None
 
     def list_unread(self, max_results: int = 20):
         return [m for m in self.inbox if self.sticky or m.id not in self.read][:max_results]
+
+    def get_thread(self, thread_id, limit=6):
+        if self.thread_error:
+            raise self.thread_error
+        return list(self.threads.get(thread_id, []))[-limit:]
 
     def send(self, to, subject, body, thread_id=None):
         args = {"to": to, "subject": subject, "body": body, "thread_id": thread_id}
@@ -99,6 +108,7 @@ class FakeCalendar:
     def __init__(self, calls: list):
         self.calls, self.busy, self.events, self.on_create = calls, [], {}, None
         self.fail_cancel = 0
+        self.multi_day = False  # opt-in: find_free_slots rolls into the next 6 days, from `day` on
         self._n = 0
 
     def is_free(self, start, end):
@@ -108,6 +118,15 @@ class FakeCalendar:
         return True
 
     def find_free_slots(self, day, minutes, limit=3):
+        if self.multi_day:
+            out = []
+            for d in range(7):
+                base = (day + timedelta(days=d)).replace(hour=9, minute=0, second=0, microsecond=0)
+                for i in range(17):
+                    c = base + timedelta(minutes=30 * i)
+                    if c >= day and self.is_free(c, c + timedelta(minutes=minutes)):
+                        out.append(c)
+            return out[:limit]
         base, out = day.replace(hour=9, minute=0, second=0, microsecond=0), []
         for i in range(0, 17):  # 09:00..17:00 in 30 min steps
             c = base + timedelta(minutes=30 * i)
@@ -225,3 +244,98 @@ def booking_item(id="m1", sender="ada@example.org", subject="Booking", body="Can
 def mail_message(id="m1", sender="ada@example.org", subject="Booking",
                  body="Can I book a haircut tomorrow at 2pm? Ada") -> MailMessage:
     return MailMessage(id=id, thread_id="t-" + id, sender=sender, subject=subject, body_text=body, received_at=NOW)
+
+
+# ---- M2: Twilio fakes. sign_twilio is an independent implementation (not the channel's compute_signature).
+import base64 as _b64  # noqa: E402
+import hashlib as _hl  # noqa: E402
+import hmac as _hmac  # noqa: E402
+
+OWNER = "whatsapp:+2348000000000"
+PUBLIC_URL = "https://demo.example.test"
+WEBHOOK_PATH = "/webhooks/twilio/whatsapp"
+AUTH_TOKEN = "test-token"
+MONITOR_TOKEN = "test-monitor"
+
+
+def sign_twilio(url: str, form: dict, token: str = AUTH_TOKEN) -> str:
+    data = url + "".join(k + form[k] for k in sorted(form))
+    return _b64.b64encode(_hmac.new(token.encode(), data.encode(), _hl.sha1).digest()).decode()
+
+
+class FakeTwilioSend:
+    """send_fn(to, body) for TwilioOwnerChannel. fail=True raises like Twilio error 63016."""
+    def __init__(self):
+        self.sent: list[tuple[str, str]] = []
+        self.fail = False
+
+    def __call__(self, to, body):
+        if self.fail:
+            raise RuntimeError("63016 outside the allowed window")
+        self.sent.append((to, body))
+        return f"SM{len(self.sent)}"
+
+    @property
+    def bodies(self):
+        return [b for _, b in self.sent]
+
+
+class SpyGet:
+    def __init__(self):
+        self.urls = []
+
+    def __call__(self, url):
+        self.urls.append(url)
+        return b"x", "image/jpeg"
+
+
+def make_twilio_toolbox(script=None, *, set_window=True, **kw):
+    """RecordingToolbox whose owner channel is the REAL TwilioOwnerChannel over FakeTwilioSend and the same
+    store/clock. Returns (tb, twilio_send, http_get_spy). Window is open (owner messaged just now) by default."""
+    from backoffice.channels.twilio_whatsapp import TwilioOwnerChannel
+    tb = make_toolbox(script, **kw)
+    send, spy = FakeTwilioSend(), SpyGet()
+    tb.owner = TwilioOwnerChannel(tb.config, tb.store, tb.clock, account_sid="ACtest", auth_token=AUTH_TOKEN,
+                                  from_number="whatsapp:+14155238886", public_base_url=PUBLIC_URL,
+                                  send_fn=send, http_get=spy)
+    if set_window:
+        tb.store.set_last_owner_message_at(tb.clock.now())
+    return tb, send, spy
+
+
+def owner_form(body: str, from_: str = OWNER, sid: str = "SM1", **extra) -> dict:
+    return {"From": from_, "Body": body, "NumMedia": "0", "MessageSid": sid, **extra}
+
+
+def pending_booking_approval(tb, **payload):
+    """A flag-free confirm_booking approval for ada@example.org, as act_ask_owner would store it."""
+    from backoffice.contracts.db import Approval
+    p = {"proposed": "confirm_booking", "sender": "ada@example.org", "thread_id": "t-m1", "type": "booking",
+         "flags": [], "message_id": "m1", "subject": "Booking", "service": "Haircut",
+         "requested_start": datetime(2026, 12, 1, 14, 0, tzinfo=TZ).isoformat(), "requested_end": None,
+         "client_name": "Ada", "holding_sent": False, **payload}
+    return tb.store.add_approval(Approval(action_proposed="booking from ada", reason="test", payload=p,
+                                          input_id="m1", created_at=tb.clock.now()))
+
+
+def make_app_client(tb, monkeypatch, *, public_url=PUBLIC_URL, auth=AUTH_TOKEN, monitor=MONITOR_TOKEN):
+    """FastAPI TestClient bound to tb. Env names per plan; unset when the value is None."""
+    from fastapi.testclient import TestClient
+    import backoffice.app as appmod
+    for k, v in (("PUBLIC_BASE_URL", public_url), ("TWILIO_AUTH_TOKEN", auth), ("MONITOR_TOKEN", monitor)):
+        monkeypatch.delenv(k, raising=False) if v is None else monkeypatch.setenv(k, v)
+    monkeypatch.setattr(appmod, "get_toolbox", lambda: tb, raising=False)
+    monkeypatch.setattr(appmod, "get_store", lambda: tb.store, raising=False)
+    if hasattr(appmod, "_toolbox"):
+        monkeypatch.setattr(appmod, "_toolbox", tb)
+    appmod.app.dependency_overrides[getattr(appmod, "get_toolbox", None)] = lambda: tb
+    return TestClient(appmod.app)
+
+
+def post_signed(client, form, *, url=PUBLIC_URL + WEBHOOK_PATH, token=AUTH_TOKEN, sig="auto"):
+    h = {}
+    if sig == "auto":
+        h["X-Twilio-Signature"] = sign_twilio(url, form, token)
+    elif sig is not None:
+        h["X-Twilio-Signature"] = sig
+    return client.post(WEBHOOK_PATH, data=form, headers=h)

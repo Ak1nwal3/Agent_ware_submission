@@ -48,14 +48,17 @@ def test_price_follows_config_not_llm():
 
 
 # 3
-def test_busy_slot_books_next_free_slot_and_says_so():
+def test_busy_slot_offers_times_never_double_books():  # M2c: explicit taken time -> offer, no auto-pick
     tb = make_toolbox(booking_script())
     from datetime import datetime as D
     tb.cal.busy.append((D(2026, 12, 1, 13, 30, tzinfo=TZ), D(2026, 12, 1, 15, 0, tzinfo=TZ)))
     r = run(tb)
-    ev = next(iter(tb.cal.events.values()))
-    assert r.act.outcome == "acted" and ev.start.hour != 14
-    assert ev.start.strftime("%H:%M") in tb.mail.sent[0]["body"]
+    assert r.act.outcome == "clarified" and tb.cal.events == {} and tb.tool_calls("calendar.create_event") == []
+    assert len(tb.mail.sent) == 1 and tb.mail.sent[0]["to"] == "ada@example.org"
+    assert "is already taken" in tb.mail.sent[0]["body"] and tb.config.ai_disclosure in tb.mail.sent[0]["body"]
+    th = tb.store.get_thread("t-m1")
+    assert th.offered_slots and th.offered_service == "Haircut"
+    assert tb.store.list_approvals("pending") == []
 
 
 def test_no_slot_clarifies_with_no_event():
@@ -110,10 +113,14 @@ def test_invalid_date_asks_owner_no_event(kw):
     assert tb.tool_calls("calendar.create_event") == [] and tb.mail.sent == []
 
 
-def test_past_or_outside_hours_asks_owner():
-    for start in (datetime(2026, 11, 29, 14, 0, tzinfo=TZ), datetime(2026, 12, 1, 22, 0, tzinfo=TZ)):
-        tb = make_toolbox(booking_script(start=start))
-        assert run(tb).act.outcome == "asked_owner"
+def test_past_asks_owner_but_future_outside_hours_clarifies():  # m2b: outside hours is a question, not an owner case
+    tb = make_toolbox(booking_script(start=datetime(2026, 11, 29, 14, 0, tzinfo=TZ)))
+    r = run(tb)
+    assert r.act.outcome == "asked_owner" and "invalid_date" in r.flags
+    tb = make_toolbox(booking_script(start=datetime(2026, 12, 1, 22, 0, tzinfo=TZ)))
+    r = run(tb)
+    assert r.act.outcome == "clarified" and "invalid_date" not in r.flags
+    assert "22:00 is outside our opening hours." in tb.mail.sent[0]["body"] and tb.cal.events == {}
 
 
 # 7
@@ -133,7 +140,12 @@ def test_non_booking_goes_to_owner(typ):
     tb = make_toolbox({Classification: Classification(type=typ, confidence=0.9), Extraction: Extraction()})
     r = run(tb, booking_item(body="please refund me"))
     assert r.act.outcome == "asked_owner" and r.approval_id
-    assert tb.owner_fake.alerts and tb.mail.sent == []
+    assert tb.owner_fake.alerts
+    if typ in ("complaint", "refund"):  # M2: one fixed holding reply with the disclosure, plus the approval
+        assert len(tb.mail.sent) == 1 and tb.config.ai_disclosure in tb.mail.sent[0]["body"]
+        assert tb.mail.sent[0]["to"] == "ada@example.org"
+    else:
+        assert tb.mail.sent == []
 
 
 def test_spam_labelled_no_reply():

@@ -17,6 +17,8 @@ def _done(rows) -> bool:
 def poll_once(tools: Toolbox) -> int:
     """Process unread mail through the pipeline. Returns the number of messages processed."""
     from ..core.pipeline import process_input  # lazy: core may still be in progress
+    if tools.store.is_paused():
+        return 0
     done = 0
     for m in tools.gmail.list_unread(20):
         try:

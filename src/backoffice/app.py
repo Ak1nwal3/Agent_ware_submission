@@ -2,8 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import hmac
+import html
+import os
+from urllib.parse import urlparse
 
-from fastapi import FastAPI
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, RedirectResponse
 
 from .store.sqlite import SqliteStore
 
@@ -18,45 +24,131 @@ def get_store() -> SqliteStore:
 
 
 app = FastAPI(title="AI Back-Office Agent")
-# M1: no auth on /pause and /resume; bind to 127.0.0.1 only. M2 adds owner-only checks.
+WEBHOOK_PATH = "/webhooks/twilio/whatsapp"
+_tools = None
+
+
+def get_toolbox():
+    global _tools
+    if _tools is None:
+        _tools = build_toolbox()
+    return _tools
+
+
+def require_token(request: Request) -> None:
+    """MONITOR_TOKEN via Bearer or Basic (any username); 503 if unset; rejects cross-site POSTs."""
+    token = os.environ.get("MONITOR_TOKEN", "")
+    if not token:
+        raise HTTPException(503, "MONITOR_TOKEN not configured")
+    if request.method == "POST":
+        origin = request.headers.get("origin")
+        if (request.headers.get("sec-fetch-site") == "cross-site"
+                or (origin and urlparse(origin).netloc != request.headers.get("host", ""))):
+            raise HTTPException(403, "cross-site request rejected")
+    got = ""
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        got = auth[7:].strip()
+    elif auth.lower().startswith("basic "):
+        try:
+            got = base64.b64decode(auth[6:]).decode().partition(":")[2]
+        except Exception:
+            got = ""
+    if not hmac.compare_digest(got.encode(), token.encode()):
+        raise HTTPException(401, "unauthorized", headers={"WWW-Authenticate": 'Basic realm="monitor"'})
 
 
 @app.get("/health")
 def health():
-    return {"ok": True, "paused": get_store().is_paused()}
+    return {"ok": True}  # no state leaked on the open endpoint
 
 
-@app.get("/audit")
+@app.get("/audit", dependencies=[Depends(require_token)])
 def audit():
     return [r.model_dump(mode="json") for r in get_store().audit_rows()[-50:]]
 
 
-@app.post("/pause")
-def pause():
-    get_store().set_paused(True)
-    return {"paused": True}
+def _switch(request: Request, paused: bool):
+    get_store().set_paused(paused)
+    if "text/html" in request.headers.get("accept", ""):
+        return RedirectResponse("/monitor", status_code=303)
+    return {"paused": paused}
 
 
-@app.post("/resume")
-def resume():
-    get_store().set_paused(False)
-    return {"paused": False}
+@app.post("/pause", dependencies=[Depends(require_token)])
+def pause(request: Request):
+    return _switch(request, True)
+
+
+@app.post("/resume", dependencies=[Depends(require_token)])
+def resume(request: Request):
+    return _switch(request, False)
+
+
+@app.get("/monitor", response_class=HTMLResponse, dependencies=[Depends(require_token)])
+def monitor():
+    st, e = get_store(), html.escape
+    paused = st.is_paused()
+    appr = "".join(f"<tr><td>{a.id}</td><td>{e(a.action_proposed)}</td><td>{e(a.reason)}</td></tr>"
+                   for a in st.list_approvals("pending")) or "<tr><td colspan=3>none</td></tr>"
+    q = "".join(f"<li>{e(m.body)}</li>" for m in st.pending_owner_messages()) or "<li>none</li>"
+    rows = "".join(f"<tr><td>{e(str(r.time))}</td><td>{e(r.decision)}</td><td>{e(r.tool_called)}</td>"
+                   f"<td>{e(r.result)}</td><td>{e(r.reason)}</td><td>{e(','.join(r.flags))}</td></tr>"
+                   for r in reversed(st.audit_rows()[-50:]))
+    btn = "resume" if paused else "pause"
+    return (f'<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=5><title>Monitor</title>'
+            f'<h1>Back-office agent: {"PAUSED" if paused else "running"}</h1>'
+            f'<form method=post action=/{btn}><button>{btn.title()}</button></form>'
+            f'<h2>Pending approvals</h2><table border=1><tr><th>id<th>action<th>why</tr>{appr}</table>'
+            f'<h2>Queued owner messages (24h window)</h2><p>window closed: delivered when the owner next messages</p><ul>{q}</ul>'
+            f'<h2>Recent audit</h2><table border=1><tr><th>time<th>decision<th>tool<th>result<th>why<th>flags</tr>{rows}</table>')
+
+
+def _handle_owner(form: dict, tools) -> None:
+    from .core.owner_commands import handle_owner_message
+    tools.owner.deliver_queue()
+    handle_owner_message(tools.owner.parse_inbound(form), tools)
+
+
+@app.post(WEBHOOK_PATH)
+async def twilio_webhook(request: Request, background: BackgroundTasks):
+    base = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
+    if not base or not os.environ.get("TWILIO_AUTH_TOKEN"):
+        raise HTTPException(503, "webhook not configured")  # fail closed
+    tools = get_toolbox()
+    verify = getattr(tools.owner, "verify_signature", None)
+    form = {k: str(v) for k, v in (await request.form()).items()}
+    if not base or verify is None or not verify(base + WEBHOOK_PATH, form,
+                                                request.headers.get("X-Twilio-Signature", "")):
+        raise HTTPException(403, "bad signature")
+    if not tools.owner.is_owner(form.get("From", "")):
+        from .contracts.pipeline import InboundItem
+        from .core.audit import audit
+        now = tools.clock.now()
+        audit(tools, InboundItem(id=f"whatsapp:{int(now.timestamp() * 1000)}", source="whatsapp",
+                                 sender=form.get("From", ""), subject="(content not logged)", received_at=now),
+              "ignored", "", "no reply sent", "only the owner number can give commands", ["non_owner_command"])
+    else:
+        tools.store.set_last_owner_message_at(tools.clock.now())
+        background.add_task(_handle_owner, form, tools)
+    return Response('<?xml version="1.0" encoding="UTF-8"?><Response></Response>', media_type="text/xml")
 
 
 def build_toolbox():
     from dotenv import load_dotenv
     load_dotenv()
-    from .channels.console_owner import ConsoleOwnerChannel
     from .contracts.pipeline import Toolbox
     from .core.openai_client import OpenAILLM
     from .store.clock import SystemClock
     from .store.config_loader import load_config
-    from .tools.factory import build_tools
+    from .tools.factory import build_owner_channel, build_tools
     cfg = load_config()
     store, clock = get_store(), SystemClock(cfg.timezone)
     mail, cal, sheets = build_tools(cfg, store, clock)
-    return Toolbox(config=cfg, store=store, gmail=mail, calendar=cal, sheets=sheets,
-                   owner=ConsoleOwnerChannel(cfg), llm=OpenAILLM(), clock=clock)
+    global _tools
+    _tools = Toolbox(config=cfg, store=store, gmail=mail, calendar=cal, sheets=sheets,
+                   owner=build_owner_channel(cfg, store, clock), llm=OpenAILLM(), clock=clock)
+    return _tools
 
 
 def main(argv=None):

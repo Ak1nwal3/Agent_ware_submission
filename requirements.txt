@@ -10,3 +10,5 @@ google-auth-oauthlib>=1.2.2
 google-auth>=2.40.2
 pytest>=9.2.0
 tzdata>=2023.3
+httpx
+python-multipart

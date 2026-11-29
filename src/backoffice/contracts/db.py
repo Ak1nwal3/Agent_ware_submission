@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal, Protocol
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .config import ConfigVersion
 
@@ -25,6 +25,8 @@ class Thread(BaseModel):
     status: Literal["open", "waiting_client", "waiting_owner", "done", "stopped"] = "open"
     follow_ups_sent: int = 0  # rule 7: max 2
     client_said_no: bool = False
+    offered_slots: list[datetime] = Field(default_factory=list)  # slots WE offered in the last "taken" reply
+    offered_service: str = ""  # config service name the offer was for
     last_activity: datetime
 
 

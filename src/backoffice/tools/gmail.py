@@ -46,6 +46,16 @@ class GmailClient:
                 out.append(m)
         return out
 
+    def get_thread(self, thread_id: str, limit: int = 6) -> list[MailMessage]:
+        t = self._users.threads().get(userId="me", id=thread_id, format="minimal").execute()
+        out = []
+        for ref in t.get("messages", [])[-limit:]:  # API returns oldest first
+            raw = self._users.messages().get(userId="me", id=ref["id"], format="raw").execute()
+            m = self._parse(ref["id"], raw)
+            m.from_me = m.sender.lower() == self._my_address()
+            out.append(m)
+        return out
+
     def _parse(self, mid: str, raw: dict) -> MailMessage:
         msg = message_from_bytes(base64.urlsafe_b64decode(raw["raw"] + "=="))
         text = html = ""
@@ -73,12 +83,16 @@ class GmailClient:
         m["To"], m["Subject"] = to, subject
         if thread_id:
             t = self._users.threads().get(userId="me", id=thread_id, format="metadata",
-                                          metadataHeaders=["Message-ID"]).execute()
+                                          metadataHeaders=["Message-ID", "Subject", "References"]).execute()
             hdrs = t["messages"][-1]["payload"]["headers"]
-            mid = next((h["value"] for h in hdrs if h["name"].lower() == "message-id"), "")
+            h = lambda n: " ".join(next((x["value"] for x in hdrs if x["name"].lower() == n), "").split())
+            mid, subj = h("message-id"), h("subject")
+            if subj:  # customer's Gmail only threads on a matching subject
+                del m["Subject"]
+                m["Subject"] = subj if subj.lower().startswith("re:") else "Re: " + subj
             if mid:
                 m["In-Reply-To"] = mid
-                m["References"] = mid
+                m["References"] = (h("references") + " " + mid).strip()
         m.set_content(body)
         return m
 

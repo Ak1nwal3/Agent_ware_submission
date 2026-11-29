@@ -35,15 +35,24 @@ def in_hours(cfg: BusinessConfig, start: datetime, end: datetime) -> bool:
                for r in cfg.hours.get(_DAYS[s.weekday()], []))
 
 
+def is_day_only(cfg: BusinessConfig, dt: datetime) -> bool:
+    """No time of day given: local 00:00, or the model answered 00:00Z.
+    shortcut: a real 01:00 Lagos request is also outside hours, so nothing legitimate is lost."""
+    l = local(cfg, dt)
+    if (l.hour, l.minute) == (0, 0):
+        return True
+    return dt.tzinfo is not None and (dt.astimezone(timezone.utc).hour, dt.astimezone(timezone.utc).minute) == (0, 0)
+
+
 def choose_slot(cfg: BusinessConfig, calendar: CalendarClient, extraction: Extraction,
                 now: datetime) -> tuple[datetime, datetime] | None:
     svc = cfg.find_service(extraction.service or "")
     dur = timedelta(minutes=duration_min(cfg, svc))
-    buf = timedelta(minutes=cfg.buffer_minutes)
     if extraction.requested_start is not None:
         s = local(cfg, extraction.requested_start)
-        if s > now and in_hours(cfg, s, s + dur) and calendar.is_free(s - buf, s + dur + buf):
-            return s, s + dur
+        if not is_day_only(cfg, extraction.requested_start):  # explicit time: that slot or nothing, never another
+            ok = s > now and in_hours(cfg, s, s + dur) and calendar.is_free(s, s + dur)  # the calendar client owns the buffer
+            return (s, s + dur) if ok else None
         day = s
     else:
         day = local(cfg, now)
@@ -52,6 +61,66 @@ def choose_slot(cfg: BusinessConfig, calendar: CalendarClient, extraction: Extra
         if c > now:
             return c, c + dur
     return None
+
+
+def _day(d: datetime) -> str:
+    return d.strftime("%a %d %b")
+
+
+def render_time_question(cfg: BusinessConfig, calendar: CalendarClient, svc: Service, s: datetime,
+                         now: datetime) -> str:
+    """Fixed templates, no LLM, no prices. s is local; 00:00 means no time given."""
+    day = _day(s)
+    c = f"Sorry, we have no free slot on {day}. Which other day suits you?"
+    try:
+        midnight = s.replace(hour=0, minute=0, second=0, microsecond=0)
+        dur = duration_min(cfg, svc)
+        cands = [local(cfg, x) for x in calendar.find_free_slots(max(midnight, local(cfg, now)), dur, 3)]
+        slots = [x for x in cands if x.date() == s.date() and x > now
+                 and in_hours(cfg, x, x + timedelta(minutes=dur))][:3]
+    except Exception:
+        rng = cfg.hours.get(_DAYS[s.weekday()], [])
+        if not rng:
+            return c
+        return f"What time on {day} suits you? We are open {rng[0].open} to {rng[-1].close}."
+    if not slots:
+        return c
+    t = [x.strftime("%H:%M") for x in slots]
+    at = t[0] if len(t) == 1 else ", ".join(t[:-1]) + " or " + t[-1]
+    a = f"We can fit your {svc.name} on {day} at {at}. Which time suits you?"
+    return a if is_day_only(cfg, s) else f"{s.strftime('%H:%M')} is outside our opening hours. " + a
+
+
+def _at(d: datetime) -> str:
+    return f"{_day(d)} at {d.strftime('%H:%M')}"
+
+
+def render_offer_question(cfg: BusinessConfig, calendar: CalendarClient, svc: Service, s: datetime,
+                          now: datetime) -> tuple[str, list[datetime]]:
+    """Fixed text, no LLM, no price. Returns the question and the slots offered (stored on the Thread)."""
+    dur = duration_min(cfg, svc)
+    try:
+        n = local(cfg, now)
+        cands = [local(cfg, x) for x in calendar.find_free_slots(max(s, n), dur, 3)]
+        slots = [x for x in cands if x > n and x != s and in_hours(cfg, x, x + timedelta(minutes=dur))][:3]
+    except Exception:
+        slots = []
+    if not slots:
+        return "Sorry, that time is already taken. Which other day or time suits you?", []
+    t = [_at(x) for x in slots]
+    lst = t[0] if len(t) == 1 else ", ".join(t[:-1]) + " or " + t[-1]
+    word = "time" if len(t) == 1 else "times"
+    verb = "is" if len(t) == 1 else "are"
+    return (f"Sorry, {_at(s)} is already taken. The next free {word} for your {svc.name} {verb} {lst}. "
+            "Please reply with the one you would like."), slots
+
+
+def render_slot_declined_email(cfg: BusinessConfig, client_name: str | None, when: str) -> tuple[str, str]:
+    """Fixed text: no price, no promise, no slot list (avoids a loop)."""
+    body = (f"Hi {clean_name(client_name)},\n\nThank you for choosing a time. Unfortunately we cannot confirm "
+            f"{when} for you. Please reply with another day or time that suits you and we will check it."
+            f"\n\n{cfg.signature}\n\n{cfg.ai_disclosure}")
+    return f"Re: your message to {cfg.business_name}", body
 
 
 def clean_name(name: str | None) -> str:
@@ -76,3 +145,19 @@ def render_booking_email(cfg: BusinessConfig, service: Service, start: datetime,
 def render_clarify_email(cfg: BusinessConfig, client_name: str | None, question: str) -> str:
     return (f"Hi {clean_name(client_name)},\n\nThanks for contacting {cfg.business_name}. {question}\n\n"
             f"{cfg.signature}\n\n{cfg.ai_disclosure}")
+
+
+def render_holding_email(cfg: BusinessConfig, client_name: str | None) -> tuple[str, str]:
+    """Fixed template for complaints/refunds: no prices, no promise of any outcome (rules 2, 5)."""
+    body = (f"Hi {clean_name(client_name)},\n\n"
+            f"Thank you for your message to {cfg.business_name}. We have received it, and a person will "
+            f"review it and reply to you.\n\n{cfg.signature}\n\n{cfg.ai_disclosure}")
+    return f"Re: your message to {cfg.business_name}", body
+
+
+_ZW = re.compile("[​-‏‪-‮⁠-⁤﻿]")
+
+
+def render_owner_reply_email(cfg: BusinessConfig, text: str) -> tuple[str, str]:
+    body = f"{_ZW.sub('', text).strip()}\n\n{cfg.signature}\n\n{cfg.ai_disclosure}"
+    return f"Re: your message to {cfg.business_name}", body
