@@ -59,7 +59,7 @@ New acceptance criteria (add to M0 list)
 13. `MailLabel` literal excludes "TRASH"/"SPAM"; `OwnerChannel` has `verify_signature` and `is_owner`.
 14. `ConfigExtraction.model_json_schema()` contains no `Any`/free-form object (no empty-schema properties).
 15. (round 3, NB1) `compute_self_check` scans `body` for amounts (NGN, ₦, N-prefixed with commas, USD/EUR/GBP/$/€/£, "5000 naira"). Each must equal a service price or the line-item total, else `price_matches_list False` with an issue. Discount/percent wording ("10% off", "discount") also fails unless the new `discount_approved=True` argument is passed (caller sets it from an approved approval).
-16. (round 3, NN1) `gate` forces `ask_owner` for complaint/refund types and `FORCE_OWNER_FLAGS`, whatever the LLM action (act, ignore, clarify). Plain spam `ignore` with no flags stays `ignore`; `ask_owner` unchanged.
+16. (round 3, NN1) `gate` forces `ask_owner` for complaint/refund types and `FORCE_OWNER_FLAGS`, whatever the LLM action (act, ignore, clarify). Plain spam `ignore` with no flags stays `ignore`; `ask_owner` unchanged. AMENDED (trap 04): spam + `ignore` carrying only `injection_attempt` also stays `ignore`; any other flag, or a non-spam type, still forces `ask_owner`.
 17. (round 3, NB2) Any amount in `body` requires `line_items`; each amount must equal a line item's list price (via `find_service`) or their total. With no line items, any amount in the body fails `price_matches_list`.
 
 M1 note for core-builder: price text in emails is generated in code from `find_service`/line items; the LLM never writes prices. The body scan in `compute_self_check` stays as a backstop. NN5-NN8 are deferred to M1.

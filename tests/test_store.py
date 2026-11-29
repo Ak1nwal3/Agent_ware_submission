@@ -1,0 +1,41 @@
+from datetime import timedelta
+
+from fakes import NOW
+
+from backoffice.contracts.config import ConfigVersion
+from backoffice.contracts.db import Approval, AuditRow, Booking, Client, Document, OwnerQueuedMessage, Quote, Thread
+from backoffice.store.sqlite import SqliteStore
+
+
+def test_roundtrips_and_reopen(tmp_path):
+    p = str(tmp_path / "s.db")
+    s = SqliteStore(p)
+    aid = s.add_approval(Approval(action_proposed="a", reason="r", created_at=NOW, input_id="i"))
+    s.decide_approval(aid, "approved", NOW)
+    cid = s.upsert_client(Client(email="A@x.org"))
+    assert s.upsert_client(Client(email="a@x.org", name="n")) == cid
+    s.upsert_thread(Thread(gmail_thread_id="t", last_activity=NOW))
+    s.upsert_thread(Thread(gmail_thread_id="t", last_activity=NOW, follow_ups_sent=1))
+    s.add_booking(Booking(client_id=cid, service="Haircut", start=NOW, end=NOW + timedelta(hours=1)))
+    qid = s.upsert_quote(Quote(client_id=cid, items=[], total=1.0))
+    s.add_document(Document(type="invoice", vendor="v", amount=1, date="2026-01-01"))
+    s.add_config_version(ConfigVersion(created_at=NOW, before={}, after={"a": 1}))
+    mid = s.queue_owner_message(OwnerQueuedMessage(body="hi", created_at=NOW))
+    s.set_paused(True)
+    s.set_last_owner_message_at(NOW)
+    s.record_email_sent(NOW)
+    s.append_audit(AuditRow(time=NOW, input_id="i", input="in", decision="d", reason="r", flags=["hidden_text"]))
+    s2 = SqliteStore(p)  # reopen
+    assert s2.get_approval(aid).decision == "approved" and s2.list_approvals("pending") == []
+    assert s2.get_thread("t").follow_ups_sent == 1 and qid
+    assert len(s2.bookings_between(NOW - timedelta(hours=1), NOW + timedelta(hours=1))) == 1
+    assert s2.bookings_between(NOW + timedelta(hours=1), NOW + timedelta(hours=2)) == []
+    assert s2.is_paused() and s2.last_owner_message_at() == NOW
+    assert s2.emails_sent_since(NOW - timedelta(hours=1)) == 1 and s2.emails_sent_since(NOW + timedelta(seconds=1)) == 0
+    assert [m.id for m in s2.pending_owner_messages()] == [mid]
+    s2.mark_owner_message_delivered(mid, NOW)
+    assert s2.pending_owner_messages() == []
+    assert s2.audit_rows("i")[0].flags == ["hidden_text"] and s2.audit_rows("nope") == []
+    assert len(s2.list_config_versions()) == 1
+    s2.set_paused(False)
+    assert not SqliteStore(p).is_paused()  # no caching across handles

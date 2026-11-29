@@ -5,7 +5,7 @@ Deadline: Mon 30 Nov, 7:00 pm WAT
 | Milestone | State |
 | --- | --- |
 | M0 Contracts | done |
-| M1 Vertical slice (booking email end to end) | not started |
+| M1 Vertical slice (booking email end to end) | done |
 | M2 Owner loop (Twilio webhook, approvals, pause, holding replies, 24h queue) | not started |
 | M3 Setup by voice note / photo | not started |
 | M4 Proactive (scheduler, chasing, summaries, demo mode) | not started |
@@ -40,6 +40,9 @@ Deadline: Mon 30 Nov, 7:00 pm WAT
 - Write a runner for the official Trap Pack (none ships with it).
 
 ## In progress
+- M1: plan done (docs/plans/m1-vertical-slice.md, 20 criteria, no contract changes). integrations-builder DONE (tools/, channels/; smoke check passed; pause rollback limited to own events). runtime-builder DONE (store/, scheduler/poll, app.py, traces/writer; smoke check passed; poll not run yet, needs core). core-builder DONE (core/ 10 files; smoke: clean booking, unknown item, send-fail rollback pass). Small fixes done (core drops rollback kwarg; poll_once retries paused items). Tests: 100/100 pass; official Trap 01-04 PASS (tests/traps/RESULTS.md). Owner-approved fixes done: gate keeps spam+injection ignored (criterion 21); invalid extraction → ask owner, send nothing (criterion 13). Side effect: core also sends bookings with missing service/time to owner (not only invalid output). M1 review round 1: 2 BLOCKING, 10 NIT (docs/reviews/m1-vertical-slice.md). B1 (pause + failed rollback → duplicate event) and decide.py:81 scope FIXED by core-builder; tests 105/105, Trap 01-04 PASS. Review round 2: B1 + decide FIXED, no new BLOCKING. M1 code DONE. Live demo FAILED: every email (incl. test booking) → backoffice/needs-owner, no action. Cause: OPENAI_MODEL in .env is not a real model (404) → every classify = unclear → owner. Owner fixes .env. API errors now visible in audit + owner alert (tested; 106/106 pass). LIVE DEMO PASSED 29 Nov 14:59: booking classified 0.99 → self-check pass → Calendar event (45 min Haircut) → reply to sender → labelled, marked read, booking row (traces/m1-20261129-145944.jsonl). M1 DONE. Check after re-run: own-address email body read as ~12 chars. Milestone also waits on owner: (1) move credentials.json → secrets/ + .gitignore (B2), (2) live demo run per plan "live demo setup". B2: credentials.json (Google OAuth secret) in repo root, not ignored → OWNER action. NIT to carry into M2: auth on /pause, /resume, /audit before ngrok. Deferred to M6 trap work: case 01 hidden text not alerted, Reply-To domain not checked (02), .ics not shown to LLM (03). Next: reviewer.
+- Deps for requirements.txt: fastapi, uvicorn, apscheduler, pydantic, pyyaml, python-dotenv, openai, google-api-python-client, google-auth-oauthlib, pytest, tzdata (Windows needs it for Africa/Lagos).
+- Owner decided: architect owns .gitignore (BLOCKED by path guard; owner must add .gitignore to architect in .claude/hooks/guard_paths.py, or create it); runtime-builder owns requirements.txt (DONE; apscheduler not installed yet → `python -m pip install -r requirements.txt`).
 
 ## Blocked
 

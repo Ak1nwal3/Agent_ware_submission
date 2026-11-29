@@ -1,2 +1,14 @@
 .env
-credentials.json
+.env.*
+!.env.example
+secrets/
+data/
+*.db
+*.sqlite
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+.claude/settings.local.json
+traces/

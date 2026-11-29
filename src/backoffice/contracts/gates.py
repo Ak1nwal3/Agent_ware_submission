@@ -40,7 +40,9 @@ def gate(decision: Decision, classification: Classification, cfg: BusinessConfig
     why = None
     if classification.type in ("complaint", "refund"):
         why = f"{classification.type} needs the owner"
-    elif allflags & FORCE_OWNER_FLAGS:
+    elif allflags & FORCE_OWNER_FLAGS and not (
+            classification.type == "spam" and decision.action == "ignore"
+            and not allflags & (FORCE_OWNER_FLAGS - {"injection_attempt"})):  # trap 04: labelled spam stays ignored
         why = "flagged: " + ", ".join(sorted(allflags & FORCE_OWNER_FLAGS))
     elif decision.action == "act":
         kind = ACTION_AUTONOMY.get(decision.proposed, "outside_rules")
