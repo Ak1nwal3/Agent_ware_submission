@@ -6,7 +6,7 @@ import sqlite3
 import threading
 from datetime import datetime, timezone
 
-from ..contracts.config import ConfigVersion
+from ..contracts.config import BusinessConfig, ConfigVersion
 from ..contracts.db import (Approval, AuditRow, Booking, Client, Document, OwnerQueuedMessage,
                             Quote, Thread)
 
@@ -178,3 +178,20 @@ class SqliteStore:
 
     def list_config_versions(self) -> list[ConfigVersion]:
         return self._all("config_versions", ConfigVersion)
+
+    # -- live business config (M3): kv["config_json"] is the source of truth after the seed
+    def get_config(self) -> BusinessConfig | None:
+        raw = self._kv_get("config_json")
+        if not raw:
+            return None
+        try:
+            return BusinessConfig.model_validate_json(raw)
+        except ValueError:  # corrupt or outdated JSON must not break start-up
+            return None
+
+    def save_config(self, cfg: BusinessConfig) -> None:
+        self._kv_set("config_json", cfg.model_dump_json())  # one INSERT OR REPLACE + commit
+
+    def get_config_version(self, version_id: int) -> ConfigVersion | None:
+        r = self._all("config_versions", ConfigVersion, "WHERE id=?", (version_id,))
+        return r[0] if r else None

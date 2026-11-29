@@ -1,6 +1,6 @@
 from datetime import timedelta
 
-from fakes import NOW
+from fakes import NOW, load_cfg
 
 from backoffice.contracts.config import ConfigVersion
 from backoffice.contracts.db import Approval, AuditRow, Booking, Client, Document, OwnerQueuedMessage, Quote, Thread
@@ -39,3 +39,43 @@ def test_roundtrips_and_reopen(tmp_path):
     assert len(s2.list_config_versions()) == 1
     s2.set_paused(False)
     assert not SqliteStore(p).is_paused()  # no caching across handles
+
+
+def test_config_roundtrip_after_reopen_and_versions(tmp_path):
+    p = str(tmp_path / "cfg.db")
+    s = SqliteStore(p)
+    assert s.get_config() is None  # None until the first start seeds it
+    cfg = load_cfg()
+    s.save_config(cfg)
+    assert SqliteStore(p).get_config() == cfg  # round-trip across handles
+
+    vid = s.add_config_version(ConfigVersion(created_at=NOW, before=cfg.model_dump(mode="json"),
+                                             after=cfg.model_dump(mode="json"), approval_id=1,
+                                             source="draft:1"))
+    version = SqliteStore(p).get_config_version(vid)
+    assert version.id == vid and version.source == "draft:1" and version.approval_id == 1
+    assert SqliteStore(p).get_config_version(vid + 999) is None  # unknown id
+    assert s.get_config_version(0) is None
+
+
+def test_corrupt_config_json_reads_as_none(tmp_path):
+    s = SqliteStore(str(tmp_path / "bad.db"))
+    s._kv_set("config_json", "{not valid json")  # private kv write is acceptable in a test
+    assert s.get_config() is None
+
+
+def test_load_or_seed_config_keeps_the_store_as_source_of_truth():
+    from backoffice.store.config_loader import load_or_seed_config
+
+    s = SqliteStore(":memory:")
+    seeded = load_or_seed_config(s)  # first start: yaml seeds the store
+    assert seeded == load_cfg() and s.get_config() == seeded
+
+    # Once seeded, a bogus path is never read: the persisted config wins.
+    assert load_or_seed_config(s, "does-not-exist.yaml") == seeded
+
+    changed = seeded.model_copy(update={"appointment_minutes": 75})
+    s.save_config(changed)
+    assert load_or_seed_config(s, "does-not-exist.yaml") == changed
+    assert s.get_config().appointment_minutes == 75
+

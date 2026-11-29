@@ -16,3 +16,13 @@ def load_config(path: str | None = None) -> BusinessConfig:
         return BusinessConfig.model_validate(data)
     except ValidationError as e:
         raise SystemExit(f"Invalid business config {path}:\n{e}") from e
+
+
+def load_or_seed_config(store, path: str | None = None) -> BusinessConfig:
+    """Store is the source of truth after the first start; the yaml is only the seed."""
+    cfg = store.get_config()
+    if cfg is not None:
+        return cfg
+    cfg = load_config(path)
+    store.save_config(cfg)
+    return cfg

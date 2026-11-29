@@ -83,6 +83,7 @@ class MediaItem(BaseModel):
 
 
 class OwnerInbound(BaseModel):
+    message_id: str = ""  # Twilio MessageSid: audit key + dedupe of webhook retries (set by parse_inbound)
     from_number: str  # "whatsapp:+234..."
     body: str = ""
     media: list[MediaItem] = []
