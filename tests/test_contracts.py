@@ -11,8 +11,8 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from backoffice.contracts import (  # noqa: E402
     BusinessConfig, Classification, ConfigDraft, Decision, Extraction, FieldChange,
-    FollowUps, InboundItem, MailClient, PipelineResult, SelfCheckResult, ActResult,
-    Trust, apply_draft, ActionBlocked, MailLabel, OwnerChannel, ConfigExtraction,
+    FollowUps, InboundItem, MailClient, OwnerInbound, PipelineResult, SelfCheckResult, ActResult,
+    Store, Trust, apply_draft, ActionBlocked, MailLabel, OwnerChannel, ConfigExtraction,
     gate, compute_self_check, check_send,
 )
 from typing import get_args  # noqa: E402
@@ -215,6 +215,23 @@ def test_mail_label_allow_list():
 
 def test_owner_channel_methods():
     assert hasattr(OwnerChannel, "verify_signature") and hasattr(OwnerChannel, "is_owner")
+
+
+def test_owner_inbound_message_id_roundtrips():
+    from backoffice.contracts.tools import MediaItem
+    msg = OwnerInbound(message_id="SM123", from_number="whatsapp:+2348000000000",
+                       body="Braids are now 16,000",
+                       media=[MediaItem(content_type="audio/ogg", data=b"OggS")],
+                       received_at=datetime(2026, 11, 29, 8, 0))
+    back = OwnerInbound.model_validate_json(msg.model_dump_json())
+    assert back == msg and back.message_id == "SM123"
+    assert OwnerInbound(from_number="whatsapp:+2348000000000",
+                        received_at=datetime(2026, 11, 29, 8, 0)).message_id == ""
+
+
+def test_store_exposes_config_methods():
+    for name in ("get_config", "save_config", "get_config_version"):
+        assert hasattr(Store, name), name
 
 
 def test_config_extraction_schema_strict_safe():

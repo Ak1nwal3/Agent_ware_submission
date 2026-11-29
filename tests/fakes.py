@@ -45,23 +45,36 @@ class FakeClock:
 
 
 class FakeLLM:
-    """script: {schema class: instance}. mode="invalid" -> schema.unclear() for everything;
-    invalid_for={Cls} -> only those schemas. A schema with no scripted value returns unclear()."""
+    """script: {schema class: instance | [instance, ...]}. A list is a queue per schema: the first is
+    used, the last stays when the queue runs out (so two ConfigExtraction calls can differ).
+    mode="invalid" -> schema.unclear() for everything; invalid_for={Cls} -> only those schemas.
+    A schema with no scripted value returns unclear(). `transcript` is what transcribe() returns."""
 
-    def __init__(self, script: dict | None = None, mode: str = "ok", invalid_for: set | None = None):
+    def __init__(self, script: dict | None = None, mode: str = "ok", invalid_for: set | None = None,
+                 transcript: str = ""):
         self.script = {SelfCheckResult: SelfCheckResult(tone_polite=True), **(script or {})}
         self.mode, self.invalid_for, self.seen = mode, invalid_for or set(), []
         self.systems: list[str] = []  # system prompts, so tests can prove history never lands there
+        self.transcript = transcript
+        self.seen_images: list[list[MediaItem]] = []  # one list per complete() call
+        self.transcribed: list[MediaItem] = []
 
     def complete(self, system, user, schema, images=None):
         self.seen.append((schema, user))
         self.systems.append(system)
+        self.seen_images.append(list(images or []))
         if self.mode == "invalid" or schema in self.invalid_for or schema not in self.script:
             return schema.unclear()
-        return self.script[schema].model_copy(deep=True)
+        value = self.script[schema]
+        if isinstance(value, list):  # queue per schema: pop the first, keep the last when exhausted
+            if not value:
+                return schema.unclear()
+            value = value.pop(0) if len(value) > 1 else value[0]
+        return value.model_copy(deep=True)
 
     def transcribe(self, audio: MediaItem) -> str:
-        return ""
+        self.transcribed.append(audio)
+        return self.transcript
 
 
 class FakeMail:
