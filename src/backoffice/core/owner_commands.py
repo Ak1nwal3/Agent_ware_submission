@@ -16,6 +16,7 @@ _APPROVAL = re.compile(r"^\s*#?(\d+)\s+([123])\b\s*(.*)$", re.S)
 _SWITCH = re.compile(r"^\s*(pause|resume)\s*[.!]?\s*$", re.I)
 _HELP = re.compile(r"^\s*(hi|hello|hey|help|\?)\s*[.!?]*\s*$", re.I)
 _UNDO = re.compile(r"^\s*undo(\s+last\s+change)?\s*[.!]?\s*$", re.I)
+_PROFILE = re.compile(r"^[\W_]*(profile|services|my\s+profile|prices)[\W_]*$", re.I)
 _LOCK =threading.Lock()  # one owner command at a time: parallel webhooks must not double-execute
 
 
@@ -55,6 +56,12 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
         st.set_paused(on)
         log("owner_pause" if on else "owner_resume", f"paused={on}", "owner command")
         _say(tools, OT.paused() if on else OT.resumed())
+        return
+
+    if _PROFILE.match(text) and not msg.media:  # read-only, live config, no LLM, no draft
+        log("owner_profile", "profile shown", "owner command")
+        for part in OT.profile(tools.config):
+            _say(tools, part)
         return
 
     from backoffice import onboarding  # lazy: onboarding imports core.audit/safety

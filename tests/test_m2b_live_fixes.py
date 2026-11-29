@@ -351,7 +351,7 @@ def test_22_template_snapshots():  # criterion 22
     assert OT.help_text([12, 13]) == (
         "\U0001F44B *Back-office assistant*\n\n*Answer a request*\n*<id> 1* Approve\n"
         "*<id> 2 your text* Edit - sends your text\n*<id> 3* Reject\n\n*Control*\n*pause* - stop all sending\n"
-        "*resume* - start again\n\n*Waiting for you:* #12, #13")
+        "*resume* - start again\n*profile* - show your business setup\n*undo* - revert the last setup change\n\n*Waiting for you:* #12, #13")
     ext = Extraction(service="Cornrows", requested_start=D(11, 30, 10, 0))
     assert OT.approval_request(CFG, 7, "booking", "ada@example.org", ext, ["price_mismatch"], "x", "hello", "", True) == (
         "\U0001F514 *Approval #7* - needs you\n\n*From:* ada@example.org\n*Wants:* Cornrows (90 min) - NGN 8,000\n"

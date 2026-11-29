@@ -122,8 +122,39 @@ def help_text(pending_ids, unknown: str | None = None) -> str:
     u = "" if unknown is None else f'{THINK} I did not understand "{esc(unknown, 40)}".\n\n'
     return (f"{WAVE} *Back-office assistant*\n\n{u}"
             "*Answer a request*\n*<id> 1* Approve\n*<id> 2 your text* Edit - sends your text\n*<id> 3* Reject\n\n"
-            "*Control*\n*pause* - stop all sending\n*resume* - start again\n\n"
+            "*Control*\n*pause* - stop all sending\n*resume* - start again\n"
+            "*profile* - show your business setup\n*undo* - revert the last setup change\n\n"
             f"*Waiting for you:* {_ids(pending_ids)}")
+
+
+_DAYS = (("mon", "Mon"), ("tue", "Tue"), ("wed", "Wed"), ("thu", "Thu"), ("fri", "Fri"), ("sat", "Sat"), ("sun", "Sun"))
+_CAP = 1200
+
+
+def profile(cfg) -> list[str]:
+    """Business profile from live config, as one or more messages (each under the cap, split on line breaks)."""
+    c, num = cfg.contact, cfg.trust.owner_whatsapp
+    head = [f"{CLIP} *{esc(cfg.business_name, 60)}*", f"*Assistant:* {esc(cfg.assistant_name, 40)}"]
+    for label, v in (("Email", c.email), ("Phone", c.phone), ("Address", c.address)):
+        if v:
+            head.append(f"*{label}:* {esc(v, 80)}")
+    head += [f"*Owner number:* ***{num[-3:]}", f"*Timezone:* {esc(cfg.timezone, 40)}", "", "*Opening hours*"]
+    for k, d in _DAYS:
+        rs = cfg.hours.get(k) or []
+        head.append(f"{d}: " + (", ".join(f"{r.open}-{r.close}" for r in rs) if rs else "closed"))
+    svc = ["", f"*Services* ({len(cfg.services)})"]
+    for s in cfg.services:
+        al = f" (also: {esc(', '.join(s.aliases), 60)})" if s.aliases else ""
+        svc.append(f"- {esc(s.name, 60)}: {cfg.currency} {s.price:,.0f}, {s.duration_min} min{al}")
+    foot = ["", "To change anything, send a photo, voice note or text. Send *undo* to revert the last change."]
+    out, cur = [], ""
+    for line in head + svc + foot:
+        if cur and len(cur) + len(line) + 1 > _CAP:
+            out.append(cur)
+            cur = line.lstrip()
+        else:
+            cur = cur + chr(10) + line if cur else line
+    return out + [cur] if cur else out
 
 
 def approved(i, detail): return f"{OK} *#{i} approved*\n{esc(detail, 200)}"
