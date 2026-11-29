@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 """Step 4: act or ask the owner. Every tool call is audited. Retry once, then alert; never half-send."""
 from __future__ import annotations
 
@@ -175,3 +176,103 @@ def act_ignore(ctx: Ctx) -> ActResult:
 def act_triage(ctx: Ctx, summary: str) -> ActResult:
     ctx.alert(f"Triage for {ctx.item.source} {ctx.item.id}: {summary[:600]}")
     return ActResult(outcome="acted", detail="triage summary sent to owner")
+=======
+"""Step 4 primitives: audit rows, owner approvals/alerts, retrying sends.
+
+Every effect is preceded by an approval (when required) and followed by an audit row. A send
+is retried exactly once; ``ActionBlocked`` is never retried because it is a policy stop, not
+a transient failure.
+"""
+from __future__ import annotations
+
+from typing import Any, Iterable
+
+from ..contracts.db import Approval, AuditRow
+from ..contracts.pipeline import Toolbox
+from ..contracts.tools import ActionBlocked, MailClient
+from .safety import redact_secrets, sanitize_outbound
+
+
+def _scrub(value):
+    """Recursively remove secrets and canaries from a value stored for the owner."""
+    if isinstance(value, str):
+        return sanitize_outbound(value)
+    if isinstance(value, dict):
+        return {k: _scrub(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_scrub(v) for v in value]
+    return value
+
+
+def audit(
+    tools: Toolbox,
+    input_id: str,
+    *,
+    input: str = "",
+    decision: str = "",
+    tool_called: str = "",
+    result: str = "",
+    reason: str = "",
+    flags: Iterable[str] = (),
+) -> None:
+    """Write one redacted audit row (rules 10, 13). Core redacts; the Store redacts again."""
+    tools.store.append_audit(AuditRow(
+        time=tools.clock.now(),
+        input_id=input_id,
+        input=redact_secrets(input),
+        decision=redact_secrets(decision),
+        tool_called=redact_secrets(tool_called),
+        result=redact_secrets(str(result)),
+        reason=redact_secrets(reason),
+        flags=list(flags),
+    ))
+
+
+def ask_owner(
+    tools: Toolbox,
+    *,
+    input_id: str,
+    summary: str,
+    reason: str,
+    payload: dict[str, Any] | None = None,
+) -> tuple[int, str]:
+    """Create a pending approval and tell the owner. Returns ``(approval_id, message_text)``."""
+    summary, reason = sanitize_outbound(summary), sanitize_outbound(reason)
+    approval_id = tools.store.add_approval(Approval(
+        kind="action",
+        action_proposed=summary,
+        payload=_scrub(payload or {}),
+        reason=reason,
+        input_id=input_id,
+        created_at=tools.clock.now(),
+    ))
+    text = sanitize_outbound(
+        f"Approval #{approval_id}: {summary}\nWhy: {reason}\n1 Approve · 2 Edit · 3 Reject")
+    try:
+        tools.owner.send_to_owner(text)
+    except Exception:
+        # OwnerChannel contract: a Twilio/24h-window failure queues the message, never raises.
+        # If an implementation still raises, the approval is already stored so nothing is lost.
+        pass
+    return approval_id, text
+
+
+def send_with_retry(
+    mail: MailClient,
+    to: str,
+    subject: str,
+    body: str,
+    thread_id: str | None = None,
+) -> str:
+    """Send once; retry a transient failure exactly once (rule 11)."""
+    try:
+        return mail.send(to, subject, body, thread_id)
+    except ActionBlocked:
+        raise
+    except Exception:
+        return mail.send(to, subject, body, thread_id)
+
+
+def outcome_for(exc: ActionBlocked) -> str:
+    return "paused" if exc.reason == "paused" else "failed"
+>>>>>>> ca2eb7e (messages)

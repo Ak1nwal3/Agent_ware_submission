@@ -1,4 +1,5 @@
 .env
+<<<<<<< HEAD
 .env.*
 !.env.example
 secrets/
@@ -12,3 +13,10 @@ __pycache__/
 venv/
 .claude/settings.local.json
 traces/
+=======
+credentials.json
+backoffice.db
+*.db-journal
+__pycache__/
+.pytest_cache/
+>>>>>>> ca2eb7e (messages)

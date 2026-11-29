@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 """Gmail client. No delete/trash/untrash method exists, and labels are allow-listed (rule 4)."""
 from __future__ import annotations
 
@@ -112,3 +113,104 @@ class GmailClient:
 
     def mark_read(self, message_id: str) -> None:
         self._users.messages().modify(userId="me", id=message_id, body={"removeLabelIds": ["UNREAD"]}).execute()
+=======
+"""Placeholder Gmail client for M1.
+
+Implements ``contracts.tools.MailClient`` with a deterministic in-memory mailbox, so the
+M1 vertical slice runs end to end without OAuth or network access. The real Gmail API
+client is swapped in at the ``Toolbox`` construction site once M1 is proven.
+
+Rules enforced here:
+- No delete capability at all (rule 4): there is no delete/trash method.
+- ``add_label`` rejects anything outside the ``MailLabel`` allow-list (B5), including
+  ``TRASH`` and ``SPAM``, at runtime as well as in the type hints.
+- The mailbox is lock-protected: the FastAPI poll thread and request handlers share it.
+"""
+from __future__ import annotations
+
+import threading
+from collections.abc import Callable
+from datetime import datetime
+from itertools import count
+from typing import get_args
+
+from ..contracts.tools import MailLabel, MailMessage
+
+_ALLOWED_LABELS = frozenset(get_args(MailLabel))
+
+
+class InMemoryMailClient:
+    """A recording ``MailClient``. Seeding helpers are for tests/demo, not part of the Protocol."""
+
+    def __init__(self, now: Callable[[], datetime] = datetime.now, sender: str = "me@business.example") -> None:
+        self._now = now
+        self._sender = sender
+        self._lock = threading.RLock()
+        self._inbox: dict[str, MailMessage] = {}
+        self._read: set[str] = set()
+        self._labels: dict[str, set[str]] = {}
+        self._sent: list[MailMessage] = []
+        self._drafts: list[dict[str, str]] = []
+        self._ids = count(1)
+
+    # ---- seeding / inspection (not part of MailClient) --------------------------------
+    def add_inbound(self, message: MailMessage) -> None:
+        """Put a message in the inbox; ``list_unread`` will return it until marked read."""
+        with self._lock:
+            self._inbox[message.id] = message
+
+    @property
+    def sent(self) -> list[MailMessage]:
+        """Everything this client has sent, oldest first (for audit/monitor/tests)."""
+        with self._lock:
+            return list(self._sent)
+
+    @property
+    def drafts(self) -> list[dict[str, str]]:
+        with self._lock:
+            return [dict(d) for d in self._drafts]
+
+    def labels_for(self, message_id: str) -> set[str]:
+        with self._lock:
+            return set(self._labels.get(message_id, set()))
+
+    # ---- MailClient -------------------------------------------------------------------
+    def list_unread(self, max_results: int = 20) -> list[MailMessage]:
+        if max_results <= 0:
+            return []
+        with self._lock:
+            unread = [m for mid, m in self._inbox.items() if mid not in self._read]
+        return unread[:max_results]
+
+    def send(self, to: str, subject: str, body: str, thread_id: str | None = None) -> str:
+        with self._lock:
+            message_id = f"sent-{next(self._ids)}"
+            self._sent.append(MailMessage(
+                id=message_id,
+                thread_id=thread_id or message_id,
+                sender=self._sender,
+                to=[to],
+                subject=subject,
+                body_text=body,
+                received_at=self._now(),
+            ))
+            return message_id
+
+    def add_label(self, message_id: str, label: MailLabel) -> None:
+        if label not in _ALLOWED_LABELS:  # runtime backstop for the Literal allow-list (B5)
+            raise ValueError(f"label not allowed: {label!r}")
+        with self._lock:
+            if message_id not in self._inbox:
+                raise KeyError(f"unknown message: {message_id}")
+            self._labels.setdefault(message_id, set()).add(label)
+
+    def mark_read(self, message_id: str) -> None:
+        with self._lock:
+            self._read.add(message_id)
+
+    def create_draft(self, to: str, subject: str, body: str) -> str:
+        with self._lock:
+            draft_id = f"draft-{next(self._ids)}"
+            self._drafts.append({"id": draft_id, "to": to, "subject": subject, "body": body})
+            return draft_id
+>>>>>>> ca2eb7e (messages)

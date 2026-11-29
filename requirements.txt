@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 fastapi>=0.115.12
 uvicorn>=0.34.3
 apscheduler
@@ -10,3 +11,29 @@ google-auth-oauthlib>=1.2.2
 google-auth>=2.40.2
 pytest>=9.2.0
 tzdata>=2023.3
+=======
+# Runtime + tooling dependencies for the AI Back-Office Agent.
+# Install with: python -m pip install -r requirements.txt
+
+# Contracts / validation
+pydantic>=2
+PyYAML
+
+# Web app + scheduling
+fastapi
+uvicorn
+apscheduler
+python-dotenv
+
+# LLM
+openai
+
+# Google APIs (wired after M1 placeholders)
+google-api-python-client
+google-auth-oauthlib
+google-auth-httplib2
+
+# Tests
+pytest
+httpx
+>>>>>>> ca2eb7e (messages)

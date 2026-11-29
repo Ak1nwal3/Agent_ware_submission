@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 """Step 2: decide. Config rules in code first; every result goes through gates.gate().
 M1: booking is fully rule-based; every other type goes to the owner, so no LLM call is needed here."""
 from __future__ import annotations
@@ -93,3 +94,43 @@ def decide(classification: Classification, extraction: Extraction, flags: list[s
 
 def s_past(cfg, st, now) -> bool:
     return local(cfg, st) <= now
+=======
+"""Step 2: decide using the owner's rules.
+
+The LLM proposes; ``contracts.gates.gate`` is the deterministic authority and runs on every
+decision (rule 1: no shortcut around step 4). Invalid output becomes ``Decision.unclear()``,
+which always means ``ask_owner``.
+"""
+from __future__ import annotations
+
+from datetime import datetime
+
+from ..contracts.config import BusinessConfig
+from ..contracts.gates import gate
+from ..contracts.llm_steps import Classification, Decision, Extraction
+from ..contracts.pipeline import InboundItem
+from . import prompts
+
+
+def decide(
+    llm,
+    cfg: BusinessConfig,
+    item: InboundItem,
+    clean_text: str,
+    classification: Classification,
+    extraction: Extraction,
+    flags: list[str],
+    now: datetime,
+) -> Decision:
+    try:
+        proposed = llm.complete(
+            prompts.DECIDE_SYSTEM,
+            prompts.decide_user(cfg, item, clean_text, classification, extraction, flags, now),
+            Decision,
+        )
+        if not isinstance(proposed, Decision):
+            proposed = Decision.unclear()
+    except Exception:
+        proposed = Decision.unclear()
+    return gate(proposed, classification, cfg, flags)
+>>>>>>> ca2eb7e (messages)

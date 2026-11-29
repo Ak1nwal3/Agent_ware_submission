@@ -19,12 +19,29 @@ Deadline: Mon 30 Nov, 7:00 pm WAT
 - Demo business type: hair/beauty salon
 - M0 contracts approved by owner
 - src/backoffice/__init__.py: none; namespace package
+- Config load path (N10): latest `ConfigVersion.after`, else `config/business.example.yaml`.
+  Config is DB-only at runtime; the agent never writes the YAML. Only an owner-approved draft
+  creates a new `ConfigVersion`.
+- M1 Google integrations run on in-memory placeholders behind the `contracts/tools.py` Protocols;
+  real Gmail/Calendar OAuth is wired after M1.
+- M1 booking confirmation uses a fixed polite template (no LLM tone call); prices are rendered
+  from `find_service` in code.
 
 ## Open decisions (owner answers these)
 - Product name: deferred (placeholder "Back-Office Agent" in one config field)
 - Track (Open / Inbox & Calendar): deferred to M6
 
 ## Done
+- M1 Vertical slice. 62/62 tests pass.
+  - Core: safety, prompts, OpenAI client, classify/extract, decide, self-check, scheduling, act,
+    pipeline (inspect -> classify/extract -> decide -> self-check -> act/ask).
+  - Integrations (placeholder): in-memory Gmail/Calendar, Sheets stub, pause guard choke point.
+  - Runtime: SQLite Store (audit redaction, approvals, pause, rate counter, owner queue),
+    system/demo clock, local owner channel, FastAPI poll loop + `/health`, `/demo/*`, `/monitor`,
+    `/pause`, `/resume`.
+  - Tests: contracts 32, M1 booking 22, runtime 8. Fakes in tests/fakes.py.
+  - Review: docs/reviews/m1-vertical-slice.md round 2. B1-B4 fixed; runtime concurrency R1 fixed.
+- M1 prereqs: `requirements.txt` created; deps installed; contract suite re-run 32/32 pass.
 - M0 Contracts. tests/test_contracts.py 32/32 pass.
   - Trap Pack analysis: tests/traps/OFFICIAL_FORMAT.md (20 cases, canary-token based, no runner)
   - Plan: docs/plans/m0-contracts.md (criteria 1-17, M1 file split per builder)
