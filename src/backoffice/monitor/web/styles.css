@@ -510,3 +510,7 @@ dl { margin: 0; }
   .sw { min-height: 44px; }
   .btn-sm { min-height: 44px; }
 }
+.bubble .acts { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+.bubble .acts .btn { cursor: default; }
+.bubble .acts .btn-primary:hover { background: var(--text); }
+.bubble .acts .btn-secondary:hover { border-color: var(--border); }

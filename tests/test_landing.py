@@ -329,3 +329,39 @@ def test_breakpoint_in_range():
     # The CSS also has a tablet range (max 1000px). The phone breakpoint is the smallest value.
     px = min(int(v) for v in re.findall(r"@media\s*\(\s*max-width\s*:\s*(\d+)px", read("styles.css")))
     assert 390 <= px <= 640
+
+
+# Telegram copy: no WhatsApp or Twilio wording on any page.
+@pytest.mark.parametrize("name", sorted(PAGES.values()))
+def test_pages_have_no_whatsapp_copy(name):
+    low = read(name).lower()
+    for word in ("whatsapp", "twilio", "numbered repl", "1 approve"):
+        assert word not in low, word
+
+
+def _chips():
+    m = re.search(r'<ol class="chips"[^>]*>(.*?)</ol>', read("index.html"), re.S)
+    assert m
+    return [re.sub(r"<[^>]+>", "", li).strip() for li in re.findall(r"<li>(.*?)</li>", m.group(1), re.S)]
+
+
+def test_landing_setup_steps_are_six():
+    steps = _chips()
+    assert len(steps) == 6
+    assert any("Connect Telegram" in s for s in steps)
+    assert any("Business profile" in s for s in steps)
+    assert "six short steps" in read("index.html")
+
+
+def test_landing_chat_panel_telegram_buttons():
+    src = read("index.html")
+    assert "The agent, on Telegram" in src
+    m = re.search(r'<section class="panel chat".*?</section>', src, re.S)
+    assert m
+    btns = re.findall(r"<button([^>]*)>(.*?)</button>", m.group(0), re.S)
+    assert [t.strip() for _, t in btns] == ["Approve", "Edit", "Reject"]
+    assert all('aria-disabled="true"' in attrs for attrs, _ in btns)
+
+
+def test_landing_trust_card_only_your_account():
+    assert "Only your account" in read("index.html")

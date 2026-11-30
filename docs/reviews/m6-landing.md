@@ -117,3 +117,33 @@ Alternative: put a visible "Coming soon" badge on the auth cards and on the fina
 ## STE style
 
 The comments in `app.py:122` and `app.py:175` and in `styles.css` follow STE. `TODO.md` follows STE.
+
+## Telegram wording pass
+
+Scope: `index.html`, `styles.css` (4 new `.bubble .acts` rules), `tests/test_landing.py` (6 new tests). `signin.html` and `signup.html` have no change. Test run: `tests/test_landing.py` has 75 passed.
+
+### BLOCKING
+
+None.
+
+- No "WhatsApp", "Twilio", "numbered repl" or "1 Approve" text is in `index.html`, `signin.html` or `signup.html`.
+- The copy agrees with the Pen text: Approve, Edit and Reject buttons; the "Only your account" trust card; six setup steps that include "Connect Telegram". The "six short steps" sentence agrees with the six chips.
+- The diff adds no external URL, no `fetch`, no `<script>` and no inline event handler.
+- The safety copy is correct: "Only your Telegram account can give the agent commands or change your setup" (rules 9 and 14).
+
+### NIT
+
+#### T1. Inert sample buttons are announced as real buttons.
+- File: `index.html:73`
+- Problem: each button has `aria-disabled="true"` and `tabindex="-1"`, so the Tab key skips it and it is not a focus trap. A screen reader in browse mode still reads "Approve, button, dimmed". The section label "Telegram message, design sample data" gives the context, so this is acceptable.
+- Fix: optional. Use `<span class="btn ...">` without a role. Then remove the `aria-disabled` assertion in `tests/test_landing.py:364`.
+
+#### T2. The `.bubble code` rule has no user.
+- File: `styles.css:106`
+- Problem: the bubble no longer has a `<code>` element. The rule is dead CSS.
+- Fix: remove the rule, or keep it. It has no effect on the page.
+
+#### T3. Disabled look is not shown.
+- File: `styles.css:513-516`
+- Problem: the hover overrides stop the hover change, but the buttons look the same as live buttons. Contrast is satisfactory: white on `--text` is 16:1, and `--text` on `--surface` is more than 15:1. The disabled state is not visible, but that agrees with the Pen design.
+- Fix: no action for this deadline.
