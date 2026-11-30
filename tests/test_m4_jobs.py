@@ -271,7 +271,7 @@ def test_daily_summary_due_once_with_counts_and_watermark(monkeypatch):
     text = tb.owner_fake.alerts[-1]
     assert "Daily summary" in text
     assert "Bookings today: 2" in text and "Quotes sent: 1" in text and "Documents logged: 1" in text
-    assert "Waiting for you:* 1" in text and f"#{aid}" in text
+    assert "Waiting for you:* 1" in text and "Send *pending*" in text and f"#{aid}" not in text
     assert tb.store.get_state("last_daily_summary_at") == NOW.isoformat()
 
     assert run_due(tb, NOW) == []  # same business day: duplicate suppressed

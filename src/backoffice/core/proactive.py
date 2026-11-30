@@ -126,6 +126,9 @@ def _deliver(tools: Toolbox, item: InboundItem, kind: str, to: str, subject: str
              mark_blocked: Callable[[], None], dedupe_within: timedelta) -> ActResult:
     """self-check -> guarded send. `kind` is 'reminder' or 'followup' (audit decision prefix)."""
     ctx = A.Ctx(item, tools)
+    if {"reminder": "reminder", "followup": "follow_up"}[kind] not in tools.config.autonomy.acts_alone:
+        audit(tools, item, f"job_{kind}_skipped", "", "not in acts_alone", "owner rules: not allowed alone", ())
+        return ActResult(outcome="ignored", detail="not in acts_alone")
     try:  # rule 12: a pause stops the model call AND every mark, so Resume still sends exactly once
         paused = tools.store.is_paused()
     except Exception:  # a store hiccup must not crash: fall through to the normal (guarded) path
@@ -254,8 +257,14 @@ def send_appointment_reminder(tools: Toolbox, booking: Booking) -> ActResult:
 
 
 def _set_reminder_sent(tools: Toolbox, booking: Booking) -> None:
-    booking.reminder_sent = True
-    tools.store.update_booking(booking)
+    # shortcut: no get_booking in the Store contract, so re-read by start time; only the flag changes on
+    # the fresh row, and a booking cancelled meanwhile is left untouched.
+    fresh = next((b for b in tools.store.bookings_between(booking.start, booking.start + timedelta(seconds=1))
+                  if b.id == booking.id), None)
+    if fresh is None or fresh.status != "confirmed":
+        return
+    fresh.reminder_sent = True
+    tools.store.update_booking(fresh)
 
 
 def _thread_by_id(tools: Toolbox, thread_id) -> Thread | None:

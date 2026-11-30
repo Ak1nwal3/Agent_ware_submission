@@ -126,6 +126,7 @@ def greeting(cfg, n_pending: int = 0) -> str:
            "- Send confirmations that say they come from an AI assistant\n"
            "- Ask you first about discounts, refunds, complaints and anything not on your price list\n"
            "- Chase quotes and send reminders\n"
+           "- Send reports: *today*, *summary* or *report*\n"
            "- Learn your setup from a photo, voice note or text (you approve every change)\n"
            "- Stop all sending when you say *pause*\n\n"
            "Send *commands* to see what you can type.")
@@ -140,6 +141,7 @@ def commands(unknown: str | None = None) -> str:
             "*12 1* / *12 2 your text* / *12 3* - answer task 12 by number\n\n"
             "*Ask or tell me*\n*note: ...* - save a note\n*show my notes*\n*research ...* - web research, saved to Docs\n"
             "*tell my customers ...* - I show a preview first\n*how many bookings today?*\n\n"
+            "*Reports*\n*today* - today's bookings\n*summary* - daily counts\n*report* - weekly report\n\n"
             "*Control*\n*pause* - stop all sending\n*resume* - start again\n\n"
             "*Setup*\n*profile* - show your business setup\n*undo* - revert the last setup change\n"
             "Send a photo (price list), a voice note or a text like \"Braids cost 15k\" to update your setup. "
@@ -283,9 +285,10 @@ def daily_summary(business, day_label, new_inputs: int, bookings: int, quotes_se
     approvals = list(approvals or [])
     if approvals:
         lines.append(f"*Waiting for you:* {len(approvals)}")
-        lines += [f"#{a} {esc(t, 60)}" for a, t in approvals[:5]]
+        lines += [f"- {esc(t, 60)}" for _, t in approvals[:5]]  # no ids: a bare yes here must not hit another task
         if len(approvals) > 5:
             lines.append(f"...and {len(approvals) - 5} more")
+        lines.append("Send *pending* to go through them.")
     else:
         lines.append("*Waiting for you:* nothing")
     return safe_text("\n".join(lines))[:_REPORT_CAP]

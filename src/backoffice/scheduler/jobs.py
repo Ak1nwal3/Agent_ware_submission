@@ -90,11 +90,7 @@ def appointment_reminders(tools, now: datetime) -> list[str]:
             continue
         if b.id is None:
             continue
-        if _done(res):  # boolean flag: safe even if core already set it
-            try:
-                tools.store.update_booking(b.model_copy(update={"reminder_sent": True}))
-            except Exception:
-                log.exception("could not mark booking %s reminded", b.id)
+        if _done(res):  # core's _set_reminder_sent already flags it (re-read, safe)
             acted.append(f"reminder:{b.id}")
     return acted
 

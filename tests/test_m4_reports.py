@@ -62,7 +62,7 @@ def test_summary_sends_the_daily_text_and_sets_the_watermark():
     text = say(tb, "summary")
     assert "Daily summary" in text
     assert "Bookings today: 1" in text and "Quotes sent: 1" in text and "Documents logged: 1" in text
-    assert f"#{aid}" in text
+    assert "Send *pending*" in text and f"#{aid}" not in text
     assert tb.store.get_state("last_daily_summary_at") == NOW.isoformat()
     assert tb.mail.sent == []
 
@@ -123,5 +123,5 @@ def test_run_due_daily_text_counts_seeded_rows(monkeypatch):
     text = tb.owner_fake.alerts[-1]
     assert "Daily summary" in text
     assert "Bookings today: 2" in text and "Quotes sent: 1" in text and "Documents logged: 1" in text
-    assert f"#{aid}" in text
+    assert "Send *pending*" in text and f"#{aid}" not in text
     assert tb.mail.sent == []

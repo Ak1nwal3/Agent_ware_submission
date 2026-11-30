@@ -156,6 +156,10 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
                 owner_focus.show(tools, rows[0])
             return
 
+    if (_TODAY.match(text) or _SUMMARY.match(text) or _REPORT.match(text)) and not msg.media \
+            and msg.message_id and st.audit_rows(iid):
+        return  # Twilio retry of the same MessageSid: no second report, no second Sheets row
+
     if _TODAY.match(text) and not msg.media:  # fixed text, no LLM, nothing sent to a customer
         rows, pend = _agenda(tools, now)
         log("owner_today", f"{len(rows)} booking(s), {len(pend)} pending", "fixed text, no LLM")
