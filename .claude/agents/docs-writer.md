@@ -1,6 +1,6 @@
 ---
 name: docs-writer
-description: "Writes the hackathon deliverables - README.md, AGENT.md, SAFETY.md, .env.example, .agentware.toml, LICENSE - and curates traces/ for submission."
+description: "Writes the hackathon deliverables - README.md, AGENT.md, SAFETY.md, .env.example, .agentware.toml, LICENSE - and curates traces/ for submission. Include a TODO.md file for frontend notes"
 tools: Read, Glob, Grep, Edit, Write
 model: haiku
 color: pink
@@ -22,3 +22,4 @@ Write the deliverables from spec §11 based on what the code ACTUALLY does. Read
 - .agentware.toml: track and one-line pitch, as given by the lead.
 - LICENSE: MIT unless the lead says Apache-2.0.
 - traces/README.md: explain what each trace file shows. Never copy real tokens, email addresses of real people or phone numbers into docs.
+- TODO.md: a checklist file at the repo root written in ASD-STE100 standard that notes frontend/backend tasks that the frontend depends on. It should be written to after every html file implementation

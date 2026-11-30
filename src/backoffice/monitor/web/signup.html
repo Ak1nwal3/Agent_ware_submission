@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connect Google | Back-Office Agent</title>
+<meta name="description" content="Connect the business Google account to Back-Office Agent.">
+<link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+<svg class="sprite" aria-hidden="true" focusable="false">
+<symbol id="i-login" viewBox="0 0 24 24"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><path d="m10 17 5-5-5-5"/><path d="M15 12H3"/></symbol>
+<symbol id="i-lock" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></symbol>
+</svg>
+<header class="auth-top">
+<a class="brand" href="/" aria-label="Back-Office Agent home">Back-Office Agent</a>
+</header>
+<main class="auth-main">
+<div class="card">
+<nav class="tabs" aria-label="Account">
+<a href="/signin" >Sign in</a><a href="/signup" aria-current="page">Connect Google</a>
+</nav>
+<h1>Connect Google</h1>
+<p class="intro">Let the agent use the business Google account for Gmail, Calendar, Sheets and Docs.</p>
+<form id="connect-form" method="post" action="/auth/google/connect">
+<button class="btn btn-primary btn-block" type="submit"><svg class="i" aria-hidden="true" focusable="false"><use href="#i-login"/></svg>Connect Google</button>
+</form>
+<p id="status" class="status" aria-live="polite"></p>
+<p class="note"><svg class="i" aria-hidden="true" focusable="false"><use href="#i-lock"/></svg><span>Google lists each access on its own screen. Allow all four: Gmail, Calendar, Sheets and Docs.</span></p>
+<p class="only">This button works only on the computer that runs the agent.</p>
+</div>
+</main>
+<script src="/assets/auth.js"></script>
+</body>
+</html>

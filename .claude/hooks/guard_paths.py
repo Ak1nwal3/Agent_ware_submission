@@ -43,6 +43,7 @@ OWNERSHIP = {
         ".agentware.toml",
         "LICENSE",
         "traces/README.md",
+	"TODO.md",
     ],
 }
 
