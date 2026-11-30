@@ -130,6 +130,14 @@ def act_booking(ctx: Ctx, svc: Service, slot: tuple[datetime, datetime], subject
     except Exception as e:
         audit(t, it, "tool_error", "store.add_booking", str(e), "record booking", ctx.flags)
         ctx.alert(f"Booking for {ctx.who} was made and emailed but could not be recorded (event {eid}).")
+    try:  # a booked client's open quote is won: stops chasing and feeds the weekly count
+        for q in t.store.list_quotes("sent"):
+            if q.client_id == ctx.client_id and ctx.client_id:
+                q.status = "won"
+                t.store.upsert_quote(q)
+                audit(t, it, "tool_call", "store.upsert_quote", f"quote {q.id} won", "booking confirmed", ctx.flags)
+    except Exception:
+        pass  # cosmetic: never affects the booking
     if notify:  # to_owner audits and swallows failures: the booking is done, never rolled back for a notice
         ctx.to_owner(OT.booking_notice(t.config, svc, it.sender, slot, client_name))
     return ActResult(outcome="acted", detail=f"booked {svc.name}")
@@ -159,7 +167,8 @@ def act_clarify(ctx: Ctx, subject: str, body: str) -> ActResult:
 
 
 def act_ask_owner(ctx: Ctx, decision: Decision, cls: Classification, ext: Extraction | None,
-                  subject: str | None = None, snippet: str = "", picked: datetime | None = None) -> ActResult:
+                  subject: str | None = None, snippet: str = "", picked: datetime | None = None,
+                  extra: dict | None = None) -> ActResult:
     t, it = ctx.tools, ctx.item
     why = decision.needs_owner_because or decision.reason
     if picked is not None:  # the slot the customer picked from OUR offer; no end, Approve recomputes it
@@ -176,7 +185,7 @@ def act_ask_owner(ctx: Ctx, decision: Decision, cls: Classification, ext: Extrac
                      "requested_start": ext.requested_start.isoformat() if ext and ext.requested_start else None,
                      "requested_end": ext.requested_end.isoformat() if ext and ext.requested_end else None,
                      "client_name": ext.client_name if ext else None, "holding_sent": ctx.holding_sent,
-                     **({"picked_slot": True} if picked is not None else {})},
+                     **({"picked_slot": True} if picked is not None else {}), **(extra or {})},
             input_id=it.id, created_at=t.clock.now()))
     except Exception as e:
         audit(t, it, "tool_error", "store.add_approval", str(e), "create approval", ctx.flags)
@@ -185,7 +194,8 @@ def act_ask_owner(ctx: Ctx, decision: Decision, cls: Classification, ext: Extrac
     audit(t, it, "tool_call", "store.add_approval", f"approval {aid}", why, ctx.flags)
     # matches approvals._execute: only a known service with no unknown_item/invalid_date flag can auto-run
     can = (decision.proposed == "confirm_booking" and bool(ext and ext.service and t.config.find_service(ext.service))
-           and not {"unknown_item", "invalid_date"} & set(ctx.flags))
+           and not {"unknown_item", "invalid_date"} & set(ctx.flags)) or (
+        decision.proposed == "reschedule" and picked is not None and bool(extra and extra.get("booking_id")))
     ctx.to_owner(OT.approval_request(t.config, aid, cls.type, it.sender, ext, ctx.flags, why, snippet,
                                      ctx.holding_note, can, picked is not None))
     r = ctx.owner_res

@@ -173,6 +173,10 @@ class SqliteStore:
     def bookings_between(self, start: datetime, end: datetime) -> list[Booking]:
         return [b for b in self._all("bookings", Booking) if _ge(b.start, start) and not _ge(b.start, end)]
 
+    def list_bookings(self, client_id: int | None = None, status: str | None = None) -> list[Booking]:
+        return [b for b in self._all("bookings", Booking)
+                if (client_id is None or b.client_id == client_id) and (status is None or b.status == status)]
+
     def upsert_quote(self, q: Quote) -> int:
         if q.id is not None:
             self._update("quotes", q)

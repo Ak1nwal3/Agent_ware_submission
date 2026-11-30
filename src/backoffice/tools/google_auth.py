@@ -8,7 +8,9 @@ from dotenv import load_dotenv
 load_dotenv(dotenv_path='.env')
 
 BASE_SCOPES = ["https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/calendar"]
-SCOPES = BASE_SCOPES + ["https://www.googleapis.com/auth/documents"]  # full list; consent script + Docs
+DOCS_SCOPE = "https://www.googleapis.com/auth/documents"
+SHEETS_SCOPE = "https://www.googleapis.com/auth/spreadsheets"
+SCOPES = BASE_SCOPES + [DOCS_SCOPE, SHEETS_SCOPE]  # full list for the consent script only
 
 
 def _saved_scopes(token_file: str) -> set[str]:

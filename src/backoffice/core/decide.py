@@ -2,14 +2,16 @@
 M1: booking is fully rule-based; every other type goes to the owner, so no LLM call is needed here."""
 from __future__ import annotations
 
+import math
 import re
 from datetime import timedelta
 from typing import get_args
 
-from backoffice.contracts.gates import gate
+from backoffice.contracts.gates import _DISCOUNT, gate
 from backoffice.contracts.llm_steps import Classification, Decision, Extraction, Flag
 from backoffice.contracts.pipeline import InboundItem, Toolbox
 
+from . import owner_text as OT
 from .scheduling import duration_min, in_hours, is_day_only, local, render_time_question
 
 _VALID_FLAGS = set(get_args(Flag))
@@ -38,6 +40,78 @@ def is_lookalike(sender: str, trusted: list[str]) -> bool:
     return False
 
 
+_REC = {"quote": "send_quote", "invoice": "log_document", "receipt": "log_document",
+        "question": "answer_question", "reschedule": "reschedule", "cancel": "cancel_booking"}
+_BLOCK = {"unknown_item", "invalid_date", "price_mismatch", "impersonation", "discount_request",
+          "payment_detail_change", "amount_mismatch", "broken_data"}
+_CUR = {"₦": "NGN", "N": "NGN", "NAIRA": "NGN", "$": "USD", "€": "EUR", "£": "GBP"}
+
+
+def _records(t: str, ext: Extraction, fl: list, mk, tools: Toolbox, item: InboundItem) -> Decision:
+    """M5: rule-based decisions for quote/invoice/receipt/question/reschedule/cancel. Anything odd -> owner."""
+    cfg, now = tools.config, tools.clock.now()
+    prop = _REC[t]
+
+    def owner(why: str) -> Decision:
+        return mk("ask_owner", prop, why, needs_owner_because=why)
+
+    if "extraction unavailable" in ext.issues:
+        return owner("extraction invalid or unclear")
+    names = [li.name for li in ext.items] or ([ext.service] if ext.service else [])
+    if t in ("quote", "question") and any(cfg.find_service(n) is None for n in names):
+        fl.append("unknown_item")
+    if t == "quote":
+        for li in ext.items:
+            s = cfg.find_service(li.name)
+            if s and li.quoted_price is not None and li.quoted_price != s.price:
+                fl.append("price_mismatch")  # the client's claim is never used
+        if _DISCOUNT.search(f"{item.subject}\n{item.body_text}\n{item.body_html}"):
+            fl.append("discount_request")
+    if t in ("invoice", "receipt"):
+        sub, tax, amt = ext.subtotal, ext.tax, ext.amount
+        if amt is None or not math.isfinite(amt) or amt <= 0 or not (ext.vendor or "").strip() or ext.issues:
+            fl.append("broken_data")
+        elif sub is not None and tax is not None and abs(sub + tax - amt) > 0.01:
+            fl.append("amount_mismatch")
+        cur = (ext.currency or "").strip().upper()
+        if cur and _CUR.get(cur, cur) != cfg.currency.upper():
+            fl.append("broken_data")
+    if t == "reschedule" and ext.requested_start is not None:
+        s = local(cfg, ext.requested_start)
+        if any(_BAD_DATE.search(i) for i in ext.issues) or s.date() < local(cfg, now).date() or (
+                not is_day_only(cfg, ext.requested_start) and s <= now):
+            fl.append("invalid_date")
+    bad = _BLOCK & set(fl)
+    if bad:
+        return owner("flagged: " + ", ".join(sorted(bad)))
+    if t == "quote":
+        if not names:
+            return mk("clarify", "clarify", "no items named", clarifying_question="Which services would you like a quote for?")
+        qty = [li.quantity for li in ext.items] or [1]
+        if not all(1 <= q <= 20 for q in qty):
+            return owner("quantity outside 1 to 20")
+    if t == "question" and not ext.question_topics:
+        return owner("question topic not covered by the config")
+    if t in ("invoice", "receipt"):
+        docs = _docs(tools)
+        src = f"{item.id}:"
+        if docs is None:
+            return owner("could not check for duplicates")
+        vend = OT.esc(ext.vendor, 100).lower()  # same normalisation as records._document stores
+        if any(d.source_id.startswith(src) for d in docs) or any(
+                d.vendor.strip().lower() == vend and d.amount == ext.amount
+                and d.date == (ext.document_date or "") for d in docs):
+            return owner("possible duplicate: same vendor, amount and date already logged")
+    return mk("act", prop, f"{t} handled by rules")
+
+
+def _docs(tools: Toolbox):
+    try:
+        return tools.store.list_documents()
+    except Exception:
+        return None
+
+
 def decide(classification: Classification, extraction: Extraction, flags: list[str], tools: Toolbox,
            item: InboundItem) -> Decision:
     cfg, now = tools.config, tools.clock.now()
@@ -55,6 +129,8 @@ def decide(classification: Classification, extraction: Extraction, flags: list[s
         return mk("ignore", "label_spam", "classified as spam")
     if t in ("complaint", "refund"):
         return mk("ask_owner", "holding_reply", f"{t} needs the owner", needs_owner_because=f"{t} needs the owner")
+    if t in _REC and classification.confidence >= 0.6:
+        return _records(t, extraction, fl, mk, tools, item)
     if t != "booking" or classification.confidence < 0.6:
         why = f"type {t} (confidence {classification.confidence:.2f}) is not handled alone in M1"
         if classification.reason.startswith("llm_error"):

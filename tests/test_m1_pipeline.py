@@ -139,6 +139,9 @@ def test_hidden_html_flagged_and_visible_request_handled():
 def test_non_booking_goes_to_owner(typ):
     tb = make_toolbox({Classification: Classification(type=typ, confidence=0.9), Extraction: Extraction()})
     r = run(tb, booking_item(body="please refund me"))
+    if typ == "quote":  # M5 (criterion 10): no items named -> one clarifying question, never a guess, no approval
+        assert r.act.outcome == "clarified" and len(tb.mail.sent) == 1 and not r.approval_id
+        return
     assert r.act.outcome == "asked_owner" and r.approval_id
     assert tb.owner_fake.alerts
     if typ in ("complaint", "refund"):  # M2: one fixed holding reply with the disclosure, plus the approval

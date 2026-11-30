@@ -259,8 +259,9 @@ def test_b2_gmail_calendar_request_base_scopes_docs_requests_full(monkeypatch):
             make()
         except Exception:
             pass  # only the scopes requested matter
-    assert asked == [ga.BASE_SCOPES, ga.BASE_SCOPES, None]  # Docs uses the default = SCOPES
-    assert ga.SCOPES == ga.BASE_SCOPES + ["https://www.googleapis.com/auth/documents"]
+    assert asked == [ga.BASE_SCOPES, ga.BASE_SCOPES, ga.BASE_SCOPES + [ga.DOCS_SCOPE]]  # Docs adds only its own scope
+    assert ga.SCOPES == ga.BASE_SCOPES + [ga.DOCS_SCOPE, ga.SHEETS_SCOPE]
+    assert ga.DOCS_SCOPE not in ga.BASE_SCOPES and ga.SHEETS_SCOPE not in ga.BASE_SCOPES
 
 
 def test_b2_create_doc_executes_once_on_failure():

@@ -155,6 +155,67 @@ def render_holding_email(cfg: BusinessConfig, client_name: str | None) -> tuple[
     return f"Re: your message to {cfg.business_name}", body
 
 
+def _tail(cfg: BusinessConfig) -> str:
+    return f"{cfg.signature}\n\n{cfg.ai_disclosure}"
+
+
+def render_quote_email(cfg: BusinessConfig, client_name: str | None, lines: list[tuple[Service, int]]):
+    """Fixed text: only list unit prices and their total appear (rule 2). Returns subject, body, line_items, total."""
+    cur = cfg.currency
+    rows = "\n".join(f"{s.name}: {q} x {cur} {s.price:,.0f}" for s, q in lines)
+    total = sum(s.price * q for s, q in lines)
+    body = (f"Hi {clean_name(client_name)},\n\nThank you for your interest in {cfg.business_name}. "
+            f"Here is your quote:\n\n{rows}\n\nTotal: {cur} {total:,.0f}\n\n"
+            f"These are our current prices. To book, just reply to this email with a day and time.\n\n{_tail(cfg)}")
+    return f"Quote from {cfg.business_name}", body, [(s.name, s.price) for s, q in lines for _ in range(q)], total
+
+
+def render_cancel_email(cfg: BusinessConfig, client_name: str | None, service: str, start: datetime) -> tuple[str, str]:
+    s = local(cfg, start)
+    body = (f"Hi {clean_name(client_name)},\n\nYour {service} appointment on {_at(s)} at {cfg.business_name} "
+            f"has been cancelled as you asked. If you would like to book again, just reply to this email."
+            f"\n\n{_tail(cfg)}")
+    return f"Booking cancelled: {service}", body
+
+
+def render_reschedule_email(cfg: BusinessConfig, service: Service, start: datetime, end: datetime,
+                            client_name: str | None) -> tuple[str, str, list[tuple[str, float]]]:
+    s, e = local(cfg, start), local(cfg, end)
+    when = f"{s.strftime('%A %d %B %Y')}, {s.strftime('%H:%M')} to {e.strftime('%H:%M')}"
+    body = (f"Hi {clean_name(client_name)},\n\nYour appointment at {cfg.business_name} has been moved.\n\n"
+            f"Service: {service.name}\nNew time: {when}\nPrice: {cfg.currency} {service.price:,.0f}\n\n"
+            f"If you need to change it again, just reply to this email.\n\n{_tail(cfg)}")
+    return f"Booking moved: {service.name}", body, [(service.name, service.price)]
+
+
+def render_answer_email(cfg: BusinessConfig, client_name: str | None, topics, services: list[Service]
+                        ) -> tuple[str, list[tuple[str, float]]]:
+    """Answer built from config only. services = the ones to list; topics decide what is shown."""
+    parts, items = [], []
+    if "hours" in topics:
+        rows = []
+        for d, lab in zip(_DAYS, ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")):
+            rng = cfg.hours.get(d, [])
+            rows.append(f"{lab}: " + (", ".join(f"{r.open}-{r.close}" for r in rng) if rng else "closed"))
+        parts.append("Opening hours:\n" + "\n".join(rows))
+    if "address" in topics and cfg.contact.address:
+        parts.append(f"Address: {cfg.contact.address}")
+    if "contact" in topics:
+        c = [x for x in (cfg.contact.email, cfg.contact.phone) if x]
+        if c:
+            parts.append("Contact: " + ", ".join(c))
+    if "prices" in topics:
+        parts.append("Prices:\n" + "\n".join(f"{s.name}: {cfg.currency} {s.price:,.0f} ({s.duration_min} min)" for s in services))
+        items = [(s.name, s.price) for s in services]
+    elif "services" in topics:
+        parts.append("Our services:\n" + "\n".join(f"{s.name} ({s.duration_min} min)" for s in services))
+    if not parts:  # config has nothing for these topics: caller asks the owner
+        return "", []
+    body = (f"Hi {clean_name(client_name)},\n\nThank you for contacting {cfg.business_name}.\n\n"
+            + "\n\n".join(parts) + f"\n\n{_tail(cfg)}")
+    return body, items
+
+
 _ZW = re.compile("[​-‏‪-‮⁠-⁤﻿]")
 
 

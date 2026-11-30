@@ -10,6 +10,7 @@ from backoffice.contracts.pipeline import InboundItem, Toolbox
 from backoffice.contracts.tools import ActionBlocked
 
 from . import act as A
+from . import records as R
 from .audit import audit
 from .scheduling import (choose_slot, is_day_only, local, render_booking_email, render_clarify_email,
                          render_offer_question, render_owner_reply_email, render_slot_declined_email)
@@ -54,6 +55,16 @@ def _execute(ap: Approval, tools: Toolbox, edit_text: str | None) -> ActResult:
         A._mark_read(ctx)
         return ActResult(outcome="acted", detail="Your reply was sent.")
 
+    if p.get("proposed") == "reschedule":
+        r = R.execute_reschedule(ctx, p, sender, p.get("client_name"), _dt(p.get("requested_start")))
+        if r.detail == "__taken__":  # taken since the pick: offer again, never move to another time
+            svc = cfg.find_service(next((b.service for b in tools.store.list_bookings() if b.id == p.get("booking_id")), "") or "")
+            st = _dt(p.get("requested_start"))
+            if svc is None or st is None:
+                return ActResult(outcome="failed", detail="This request cannot be moved automatically.")
+            return _reoffer(ctx, ap, svc, Extraction(service=svc.name, client_name=p.get("client_name"), requested_start=st),
+                            sender, p.get("booking_id"))
+        return r
     if p.get("proposed") != "confirm_booking":
         return ActResult(outcome="acted", detail="Marked handled. Nothing was sent.")
 
@@ -83,7 +94,7 @@ def _execute(ap: Approval, tools: Toolbox, edit_text: str | None) -> ActResult:
     return r
 
 
-def _reoffer(ctx: A.Ctx, ap: Approval, svc, ext: Extraction, sender: str) -> ActResult:
+def _reoffer(ctx: A.Ctx, ap: Approval, svc, ext: Extraction, sender: str, booking_id: int | None = None) -> ActResult:
     tools, item, p = ctx.tools, ctx.item, ap.payload
     now = tools.clock.now()
     q, offer = render_offer_question(tools.config, tools.calendar, svc, local(tools.config, ext.requested_start), now)
@@ -102,6 +113,7 @@ def _reoffer(ctx: A.Ctx, ap: Approval, svc, ext: Extraction, sender: str) -> Act
             if tid:
                 th = tools.store.get_thread(tid) or Thread(gmail_thread_id=tid, last_activity=now)
                 th.offered_slots, th.offered_service = offer, (svc.name if offer else "")
+                th.offered_booking_id = booking_id if offer else None
                 th.status, th.last_activity = "waiting_client", now
                 tools.store.upsert_thread(th)
         except Exception:

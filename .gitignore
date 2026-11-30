@@ -11,4 +11,6 @@ __pycache__/
 .venv/
 venv/
 .claude/settings.local.json
-traces/
+traces/*
+!traces/__init__.py
+!traces/writer.py

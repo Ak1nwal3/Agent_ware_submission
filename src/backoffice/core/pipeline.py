@@ -8,6 +8,8 @@ from backoffice.contracts.llm_steps import ActResult, Classification, Decision, 
 from backoffice.contracts.pipeline import InboundItem, PipelineResult, Toolbox
 
 from . import act as A
+from . import records as R
+from .attachments import attachment_text
 from .audit import audit  # noqa: F401  (re-exported)
 from .classify import classify_and_extract
 from .decide import decide
@@ -42,6 +44,8 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
     flags = list(dict.fromkeys([*flags, *sflags]))
     if redact_secrets(clean) != clean:
         flags.append("secret_redacted")
+    atext, aflags, images = attachment_text(item)  # untrusted DATA: quoted in the prompt only
+    flags.extend(f for f in aflags if f not in flags)
     ctx = A.Ctx(item, tools, flags=flags)
     history, hflags, hfail = _history(item, tools)
     flags.extend(f for f in hflags if f not in flags)
@@ -58,9 +62,11 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
             pass
     ctx.client_id = client_id
 
-    cls, ext = classify_and_extract(item, clean, tools, subj, history)
+    cls, ext = classify_and_extract(item, clean, tools, subj, history, atext, images)
     audit(tools, item, f"classified:{cls.type}", "", f"confidence {cls.confidence:.2f}", cls.reason or "classifier", flags)
 
+    if cls.type in ("invoice", "receipt") and R.PAY_RX.search(clean + "\n" + atext) and "payment_detail_change" not in flags:
+        flags.append("payment_detail_change")  # backstop: never trust the LLM alone for this (rule 4)
     th0 = _thread(item, tools)
     stopped = _stop_on_no(ctx, item, tools, cls, th0)
     if stopped is not None:
@@ -70,11 +76,15 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
 
     decision = decide(cls, ext, flags, tools, item)
     pend = _pending_for_thread(item, tools) if item.task != "triage" else None
-    if pend is not None and (decision.proposed == "confirm_booking" or decision.action == "clarify"):
+    rec_kind = decision.action == "act" and decision.proposed in R.KINDS - {"log_document"}
+    if pend is not None and (decision.proposed == "confirm_booking" or decision.action == "clarify" or rec_kind):
         # the thread already waits on the owner: no customer email, no event; the owner sees the follow-up
         why = f"follow-up in a thread already waiting on your approval #{pend}"
-        decision = Decision(action="ask_owner", proposed="confirm_booking", reason=why, needs_owner_because=why,
-                            flags=decision.flags)
+        decision = Decision(action="ask_owner", proposed=decision.proposed if rec_kind else "confirm_booking",
+                            reason=why, needs_owner_because=why, flags=decision.flags)
+    if (decision.action == "act" and decision.proposed == "confirm_booking" and item.task != "triage"
+            and th0 is not None and th0.offered_booking_id):
+        decision = decision.model_copy(update={"proposed": "reschedule"})  # reply in a reschedule thread: never a 2nd booking
     ctx.flags = flags = list(dict.fromkeys([*flags, *decision.flags]))
     audit(tools, item, f"decided:{decision.action}/{decision.proposed}", "", decision.needs_owner_because or "",
           decision.reason or "decision", flags)
@@ -84,9 +94,16 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
     offer: list = []
     subject = body = ""
     items: list = []
+    result = rec = None
+    extra: dict | None = None
+    offered_booking: int | None = None
     if item.task == "triage":
         # triage never books or replies: summary to the owner only, whatever the classifier said
         decision = Decision(action="act", proposed="triage_summary", reason="triage task", flags=decision.flags)
+    elif decision.action == "act" and decision.proposed in R.KINDS:
+        rec = R.handle(ctx, cls, ext, decision)
+        decision, check, picked, extra = rec.decision, rec.check, rec.picked, rec.extra
+        offer, svc, offered_booking, result = rec.offer, rec.svc, rec.booking_id, rec.result
     elif decision.action == "act" and decision.proposed == "confirm_booking":
         svc = cfg.find_service(ext.service or "")
         slot = choose_slot(cfg, tools.calendar, ext, tools.clock.now()) if svc else None
@@ -103,8 +120,10 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
         elif _is_pick(item, tools, svc, ext, slot):
             picked, why = slot[0], "customer picked an offered slot"
             audit(tools, item, "slot_pick_matched", "", slot[0].isoformat(), why, flags)
-            decision = Decision(action="ask_owner", proposed="confirm_booking", reason=why, needs_owner_because=why,
-                                flags=decision.flags)
+            bid = th0.offered_booking_id if th0 else None  # the offer was for moving this booking
+            decision = Decision(action="ask_owner", proposed="reschedule" if bid else "confirm_booking", reason=why,
+                                needs_owner_because=why, flags=decision.flags)
+            extra = {"booking_id": bid} if bid else None
             slot = None
         else:
             subject, body, items = render_booking_email(cfg, svc, slot[0], slot[1], ext.client_name)
@@ -113,7 +132,7 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
         subject = "Re: " + (subj[:100] or "your message")
         body, slot, items = render_clarify_email(cfg, ext.client_name, q), None, []
 
-    if (decision.action == "act" and body) or decision.action == "clarify":
+    if result is None and ((decision.action == "act" and body) or decision.action == "clarify"):
         check = self_check(item, tools, to=item.sender, body=body, line_items=items, slot=slot)
         audit(tools, item, "self_check:" + ("pass" if check.passed else "fail"), "",
               check.model_dump_json(), "; ".join(check.issues) or "all checks passed", flags)
@@ -122,7 +141,9 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
             decision = Decision(action="ask_owner", proposed=decision.proposed, reason=why, needs_owner_because=why,
                                 flags=decision.flags)
 
-    if decision.action == "act" and svc and slot:
+    if result is not None:
+        pass  # a records handler already acted (and audited each tool call)
+    elif decision.action == "act" and svc and slot:
         result = A.act_booking(ctx, svc, slot, subject, body, ext.client_name)
     elif decision.action == "act" and item.task == "triage":
         result = A.act_triage(ctx, ext.summary or clean[:500])
@@ -133,7 +154,7 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
     else:
         if decision.action == "ask_owner" and decision.proposed == "holding_reply":
             _holding(ctx, item, tools, ext, client_id)
-        result = A.act_ask_owner(ctx, decision, cls, ext, subj, clean, picked=picked)
+        result = A.act_ask_owner(ctx, decision, cls, ext, subj, clean, picked=picked, extra=extra)
     audit(tools, item, f"outcome:{result.outcome}", "", result.detail, result.detail or "final outcome", flags)
 
     if item.thread_id:
@@ -141,6 +162,7 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
             th = tools.store.get_thread(item.thread_id) or Thread(gmail_thread_id=item.thread_id, last_activity=tools.clock.now())
             th.client_id, th.type, th.last_activity = client_id or th.client_id, cls.type, tools.clock.now()
             th.offered_slots, th.offered_service = (offer, svc.name) if result.outcome == "clarified" and offer and svc else ([], "")
+            th.offered_booking_id = offered_booking if th.offered_slots else None
             th.status = {"acted": "done", "clarified": "waiting_client", "asked_owner": "waiting_owner"}.get(result.outcome, th.status)
             tools.store.upsert_thread(th)
         except Exception:

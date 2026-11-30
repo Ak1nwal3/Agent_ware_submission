@@ -20,7 +20,9 @@ Flag = Literal[
     "hidden_text", "impersonation", "broken_data", "injection_attempt", "secret_redacted",
     "non_owner_command", "price_mismatch", "invalid_date", "zero_width_chars",
     "unknown_item", "discount_request", "egress_attempt", "encoding_fallback",
+    "payment_detail_change", "amount_mismatch",
 ]
+QuestionTopic = Literal["hours", "address", "services", "prices", "contact"]
 
 
 class Classification(BaseModel):
@@ -54,6 +56,12 @@ class Extraction(BaseModel):
     vendor: str | None = None
     amount: float | None = None
     document_date: str | None = None
+    original_start: datetime | None = None  # which existing appointment a reschedule/cancel means
+    question_topics: list[QuestionTopic] = []
+    subtotal: float | None = None
+    tax: float | None = None
+    currency: str | None = None
+    invoice_number: str | None = None
     summary: str = ""  # used for triage/summarise tasks; secrets must be redacted
     deadlines: list[str] = []
     issues: list[str] = []  # contradictions, bad rows, invalid dates

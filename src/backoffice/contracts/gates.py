@@ -20,7 +20,8 @@ ACTION_AUTONOMY: dict[ActionKind, AutonomyAction | None] = {
     "triage_summary": "logging", "owner_command": "outside_rules", "none": None,
 }
 FORCE_OWNER_FLAGS: set[str] = {"discount_request", "unknown_item", "impersonation",
-                               "injection_attempt", "price_mismatch", "invalid_date"}
+                               "injection_attempt", "price_mismatch", "invalid_date",
+                               "payment_detail_change", "amount_mismatch"}
 
 
 _CUR = r"(?:NGN|USD|EUR|GBP|₦|\$|€|£|\bN(?=\s?\d))"  # "N" is case-sensitive so "in 5pm" is not a price

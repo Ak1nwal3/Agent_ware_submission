@@ -48,6 +48,9 @@ _FLAG_WORDS = {
     "discount_request": "They asked for a discount.",
     "impersonation": "The sender address looks like a copy of a trusted address.",
     "injection_attempt": "The message tries to give me instructions. I ignored them.",
+    "payment_detail_change": "It asks to use new or changed bank details. I paid nothing and logged nothing.",
+    "amount_mismatch": "The total does not match subtotal plus tax. Nothing was logged.",
+    "broken_data": "The document is incomplete or looks broken. Nothing was logged.",
 }
 
 
@@ -257,6 +260,22 @@ def booking_notice(cfg, svc, sender, slot, client_name) -> str:
             f"*Service:* {esc(s.name, 60)} ({s.duration_min} min) - {cfg.currency} {s.price:,.0f}\n"
             f"*When:* {local(cfg, slot[0]).strftime('%a %d %b, %H:%M')}\n\n"
             "Confirmation emailed. Nothing needed from you.")
+
+
+def cancel_notice(cfg, sender, service, start) -> str:
+    return (f"\U0001F5D1️ *Booking cancelled*\n\n*Who:* {esc(sender, 80)}\n*Service:* {esc(service, 60)}\n"
+            f"*Was:* {local(cfg, start).strftime('%a %d %b, %H:%M')}\n\nCalendar event removed and they were emailed. "
+            "Nothing needed from you.")
+
+
+def reschedule_notice(cfg, sender, service, old_start, slot) -> str:
+    return (f"\U0001F4C5 *Booking moved*\n\n*Who:* {esc(sender, 80)}\n*Service:* {esc(service, 60)}\n"
+            f"*From:* {local(cfg, old_start).strftime('%a %d %b, %H:%M')}\n"
+            f"*To:* {local(cfg, slot[0]).strftime('%a %d %b, %H:%M')}\n\nConfirmation emailed. Nothing needed from you.")
+
+
+def sheets_created(url: str) -> str:
+    return f"{INFO} *Records spreadsheet ready*\nI created your records spreadsheet: {safe_text(url)[:200]}"  # esc() would strip the underscores of the id
 
 
 CAL = "\U0001F4C5"

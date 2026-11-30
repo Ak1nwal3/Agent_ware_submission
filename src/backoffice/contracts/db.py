@@ -27,6 +27,7 @@ class Thread(BaseModel):
     client_said_no: bool = False
     offered_slots: list[datetime] = Field(default_factory=list)  # slots WE offered in the last "taken" reply
     offered_service: str = ""  # config service name the offer was for
+    offered_booking_id: int | None = None  # reschedule offer: the booking the offered slots would move
     last_activity: datetime
 
 
@@ -50,6 +51,7 @@ class Quote(BaseModel):
     sent_at: datetime | None = None
     follow_ups_sent: int = 0
     status: Literal["draft", "sent", "won", "declined", "stopped"] = "draft"
+    sheets_row: str = ""
 
 
 class Document(BaseModel):
@@ -59,6 +61,7 @@ class Document(BaseModel):
     amount: float
     date: str
     sheets_row: str = ""
+    source_id: str = ""  # gmail message id + ":" + attachment name; replay/duplicate guard
 
 
 class Approval(BaseModel):
@@ -124,6 +127,7 @@ class Store(Protocol):
     def upsert_client(self, c: Client) -> int: ...
     def add_booking(self, b: Booking) -> int: ...
     def bookings_between(self, start: datetime, end: datetime) -> list[Booking]: ...
+    def list_bookings(self, client_id: int | None = None, status: str | None = None) -> list[Booking]: ...
     def upsert_quote(self, q: Quote) -> int: ...
     def add_document(self, d: Document) -> int: ...
     # proactive jobs (M4): row reads for chasing/reports + small job watermarks.

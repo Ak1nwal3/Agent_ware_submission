@@ -8,7 +8,7 @@ from .calendar import GoogleCalendarClient
 from .docs import GoogleDocsClient
 from .gmail import GmailClient
 from .pause_guard import GuardedCalendar, GuardedDocs, GuardedMail, GuardedSheets
-from .sheets import NullSheets
+from .sheets import GoogleSheetsClient, NullSheets
 
 
 def build_tools(cfg, store, clock):
@@ -22,6 +22,11 @@ def build_tools(cfg, store, clock):
 def build_docs(cfg, store, clock):
     """Doc ids (NOTES_DOC_ID / RESEARCH_DOC_ID env, else kv + create-on-first-use) are resolved by core."""
     return GuardedDocs(GoogleDocsClient(), store)
+
+
+def build_sheets(cfg, store, clock):
+    """Real Sheets; app.py calls this only when the saved token already has the Sheets scope."""
+    return GuardedSheets(GoogleSheetsClient(store=store), store)
 
 
 def build_owner_channel(cfg, store, clock):

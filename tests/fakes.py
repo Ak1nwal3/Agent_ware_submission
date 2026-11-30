@@ -185,7 +185,9 @@ class FakeCalendar:
         return eid
 
     def move_event(self, event_id, start, end):
-        self.calls.append(("calendar.move_event", {"id": event_id}, None))
+        self.calls.append(("calendar.move_event", {"id": event_id, "start": start, "end": end}, None))
+        if event_id in self.events:  # the moved event now blocks its new time, like the real calendar
+            self.events[event_id] = self.events[event_id].model_copy(update={"start": start, "end": end})
 
     def cancel_event(self, event_id):
         if self.fail_cancel > 0:
@@ -197,10 +199,16 @@ class FakeCalendar:
 
 
 class FakeSheets:
+    """rows: every successfully appended (tab, row). fail=N makes the next N appends raise (retry-once tests)."""
     def __init__(self, calls: list):
-        self.calls = calls
+        self.calls, self.rows, self.fail = calls, [], 0
 
     def append_row(self, tab, row):
+        if self.fail > 0:
+            self.fail -= 1
+            self.calls.append(("sheets.append_row", {"tab": tab, "row": row}, "ERROR"))
+            raise RuntimeError("sheets failed")
+        self.rows.append((tab, row))
         self.calls.append(("sheets.append_row", {"tab": tab, "row": row}, "r1"))
         return "r1"
 
@@ -272,6 +280,7 @@ class RecordingToolbox(Toolbox):
     owner_fake: FakeOwner
     fake_llm: FakeLLM
     docs_fake: FakeDocs
+    sheets_fake: FakeSheets
 
     def sent_mail(self) -> list[dict]:
         return self.mail.sent
@@ -294,6 +303,7 @@ def make_toolbox(script: dict | None = None, *, cfg: BusinessConfig | None = Non
                           docs=GuardedDocs(fdocs, store) if docs else None,
                           owner=owner, llm=llm, clock=clock)
     tb.calls, tb.mail, tb.cal, tb.owner_fake, tb.fake_llm, tb.docs_fake = calls, mail, cal, owner, llm, fdocs
+    tb.sheets_fake = sheets
     return tb
 
 

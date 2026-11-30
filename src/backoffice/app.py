@@ -152,13 +152,26 @@ def _build_docs_or_none(cfg, store, clock):
     startup never opens a consent flow for it."""
     try:
         from .tools.factory import build_docs
-        from .tools.google_auth import SCOPES, _saved_scopes
-        if not set(SCOPES) <= _saved_scopes(os.getenv("GOOGLE_TOKEN_FILE") or ""):
+        from .tools.google_auth import BASE_SCOPES, DOCS_SCOPE, _saved_scopes
+        if not set(BASE_SCOPES + [DOCS_SCOPE]) <= _saved_scopes(os.getenv("GOOGLE_TOKEN_FILE") or ""):
             raise RuntimeError("token lacks the Docs scope")
         return build_docs(cfg, store, clock)
     except Exception as e:  # never block or crash startup
         print(f"Docs disabled ({type(e).__name__}): run python -m backoffice.tools.google_auth")
         return None
+
+
+def _build_sheets_or_null(cfg, store, clock, null_sheets):
+    """Real Sheets only if the saved token already has the Sheets scope; never prompts at startup."""
+    try:
+        from .tools.factory import build_sheets
+        from .tools.google_auth import BASE_SCOPES, SHEETS_SCOPE, _saved_scopes
+        if not set(BASE_SCOPES + [SHEETS_SCOPE]) <= _saved_scopes(os.getenv("GOOGLE_TOKEN_FILE") or ""):
+            raise RuntimeError("token lacks the Sheets scope")
+        return build_sheets(cfg, store, clock)
+    except Exception as e:
+        print(f"Sheets disabled ({type(e).__name__}): run python -m backoffice.tools.google_auth")
+        return null_sheets
 
 
 def build_toolbox():
@@ -176,7 +189,8 @@ def build_toolbox():
     if os.environ.get("DEMO_MODE", "").strip().lower() in ("1", "true", "yes"):
         demo = cfg.demo_mode.model_copy(update={"enabled": True})
     clock = SystemClock(cfg.timezone, demo)
-    mail, cal, sheets = build_tools(cfg, store, clock)
+    mail, cal, null_sheets = build_tools(cfg, store, clock)  # build_tools already returns GuardedSheets(NullSheets)
+    sheets = _build_sheets_or_null(cfg, store, clock, null_sheets)
     docs = _build_docs_or_none(cfg, store, clock)
     global _tools
     _tools = Toolbox(config=cfg, store=store, gmail=mail, calendar=cal, sheets=sheets, docs=docs,
