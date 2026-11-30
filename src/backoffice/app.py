@@ -6,10 +6,12 @@ import base64
 import hmac
 import html
 import os
+from pathlib import Path
 from urllib.parse import urlparse
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 
 from .store.sqlite import SqliteStore
 
@@ -117,6 +119,29 @@ def monitor():
             f'<h2>Recent audit</h2><table border=1><tr><th>time<th>decision<th>tool<th>result<th>why<th>flags</tr>{rows}</table>')
 
 
+# Public static pages. They read no store and need no token.
+WEB_DIR = Path(__file__).parent / "monitor" / "web"
+
+
+def _page(name: str) -> FileResponse:
+    return FileResponse(WEB_DIR / name, media_type="text/html")
+
+
+@app.get("/", include_in_schema=False)
+def landing_page():
+    return _page("index.html")
+
+
+@app.get("/signin", include_in_schema=False)
+def signin_page():
+    return _page("signin.html")
+
+
+@app.get("/signup", include_in_schema=False)
+def signup_page():
+    return _page("signup.html")
+
+
 def _handle_owner(form: dict, tools) -> None:
     from .core.owner_commands import handle_owner_message
     tools.owner.deliver_queue()
@@ -145,6 +170,10 @@ async def twilio_webhook(request: Request, background: BackgroundTasks):
         tools.store.set_last_owner_message_at(tools.clock.now())
         background.add_task(_handle_owner, form, tools)
     return Response('<?xml version="1.0" encoding="UTF-8"?><Response></Response>', media_type="text/xml")
+
+
+# The mount path /assets matches no other route, so it shadows nothing.
+app.mount("/assets", StaticFiles(directory=WEB_DIR), name="assets")
 
 
 def _build_docs_or_none(cfg, store, clock):
