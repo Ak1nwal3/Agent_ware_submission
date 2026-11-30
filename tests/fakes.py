@@ -202,6 +202,7 @@ class FakeSheets:
     """rows: every successfully appended (tab, row). fail=N makes the next N appends raise (retry-once tests)."""
     def __init__(self, calls: list):
         self.calls, self.rows, self.fail = calls, [], 0
+        self.updates, self.fail_update = [], 0  # (tab, ref, column, value) of every successful update_cell
 
     def append_row(self, tab, row):
         if self.fail > 0:
@@ -213,6 +214,11 @@ class FakeSheets:
         return "r1"
 
     def update_cell(self, tab, row_ref, column, value):
+        if self.fail_update > 0:
+            self.fail_update -= 1
+            self.calls.append(("sheets.update_cell", {"tab": tab, "ref": row_ref}, "ERROR"))
+            raise RuntimeError("sheets update failed")
+        self.updates.append((tab, row_ref, column, value))
         self.calls.append(("sheets.update_cell", {"tab": tab, "ref": row_ref}, None))
 
 

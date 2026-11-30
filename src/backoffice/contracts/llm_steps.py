@@ -113,7 +113,7 @@ class SelfCheckResult(BaseModel):
 
 
 BusinessQuery = Literal["bookings_today", "bookings_this_week", "next_booking", "pending_count",
-                        "client_count", "find_client"]
+                        "client_count", "find_client", "prices", "hours"]
 
 
 class EmailCustomersPlan(BaseModel):
@@ -133,6 +133,8 @@ class OwnerIntent(BaseModel):
     text: str = ""  # note text / research question / edit text
     query: BusinessQuery | None = None
     client: str | None = None
+    items: list[str] = []  # query=prices: service names the owner asked about (empty = whole list); matched by code
+    day: Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"] | None = None  # query=hours: None = all days
     plan: EmailCustomersPlan | None = None
     task_action: Literal["approve", "reject", "edit"] | None = None
 

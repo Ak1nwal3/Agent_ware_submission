@@ -15,6 +15,7 @@ class Client(BaseModel):
     email: str
     phone: str = ""
     notes: str = ""
+    sheets_row: str = ""  # row ref of this client's line on the Clients tab ("" = not yet written)
 
 
 class Thread(BaseModel):

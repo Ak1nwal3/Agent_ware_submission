@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+from email.utils import parseaddr
 from typing import Any, Callable
 
 from backoffice.contracts.config import Service
@@ -14,7 +15,7 @@ from backoffice.contracts.tools import ActionBlocked, CalendarEvent
 from .audit import audit
 from . import owner_focus, owner_text as OT
 from .owner_text import safe_text  # noqa: F401  (re-exported)
-from .scheduling import clean_name
+from .scheduling import clean_name, local
 
 
 @dataclass
@@ -130,6 +131,10 @@ def act_booking(ctx: Ctx, svc: Service, slot: tuple[datetime, datetime], subject
     except Exception as e:
         audit(t, it, "tool_error", "store.add_booking", str(e), "record booking", ctx.flags)
         ctx.alert(f"Booking for {ctx.who} was made and emailed but could not be recorded (event {eid}).")
+    n = clean_name(client_name)
+    if n == "there":  # fall back to the From display name; still untrusted data, only reaches a cell via the formula guard
+        n = clean_name(parseaddr(it.sender)[0])
+    sync_client_row(ctx, ctx.client_id, "" if n == "there" else n)
     try:  # a booked client's open quote is won: stops chasing and feeds the weekly count
         for q in t.store.list_quotes("sent"):
             if q.client_id == ctx.client_id and ctx.client_id:
@@ -141,6 +146,40 @@ def act_booking(ctx: Ctx, svc: Service, slot: tuple[datetime, datetime], subject
     if notify:  # to_owner audits and swallows failures: the booking is done, never rolled back for a notice
         ctx.to_owner(OT.booking_notice(t.config, svc, it.sender, slot, client_name))
     return ActResult(outcome="acted", detail=f"booked {svc.name}")
+
+
+def sync_client_row(ctx: Ctx, client_id: int | None, name: str = "") -> None:
+    """One Clients-tab row per client, all values from the store (code). Never raises, never blocks a booking:
+    Sheets/pause failures are audited by ctx.retry (rule 10). No bulk backfill: rows appear on the next booking event."""
+    t = ctx.tools
+    try:
+        c = t.store.get_client(client_id) if client_id else None
+        if c is None:
+            return
+        if name and not c.name:  # never overwrite an existing name
+            c.name = name
+            t.store.upsert_client(c)
+        now = t.clock.now()
+        live = [b for b in t.store.list_bookings(client_id) if b.status != "cancelled"]
+        past = [b.start for b in live if b.start <= now]
+        row = [c.name, c.email, len(live), local(t.config, max(past)).strftime("%Y-%m-%d") if past else "",
+               ", ".join(dict.fromkeys(b.service for b in sorted(live, key=lambda b: b.start))),
+               local(t.config, now).strftime("%Y-%m-%d %H:%M")]
+        if not c.sheets_row:
+            ref = ctx.retry("sheets.append_row", lambda: t.sheets.append_row("clients", row), {"tab": "clients", "row": row},
+                            "sync client row")
+            ref = str(ref or "")
+            c.sheets_row = "" if ref.startswith("null:") or ref.endswith("!?") else ref  # never keep a "null:..." / "Clients!?" placeholder
+            t.store.upsert_client(c)
+            return
+        for col, v in zip("ABCDEF", row):
+            ctx.retry("sheets.update_cell", lambda col=col, v=v: t.sheets.update_cell("clients", c.sheets_row, col, v),
+                      {"tab": "clients", "column": col}, "sync client row")
+    except Exception as e:  # tool errors were audited by ctx.call; store errors were not, so audit here (rule 10)
+        try:
+            audit(t, ctx.item, "tool_error", "sync_client_row", type(e).__name__, "client row sync; booking stands", ctx.flags)
+        except Exception:
+            pass
 
 
 def _rollback(ctx: Ctx, eid: Any) -> bool:

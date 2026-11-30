@@ -74,7 +74,10 @@ INTENT_SYSTEM = (
     "and plan.note with at most 2 neutral sentences using the owner's words, no amounts, no discounts, no addresses); "
     "add_note (save a note: text = the note, client = a client name if one is named); research (look something up: "
     "text = the question); business_question (set query to one of bookings_today, bookings_this_week, next_booking, "
-    "pending_count, client_count, find_client; client = the name searched for find_client); read_notes (show saved "
+    "pending_count, client_count, find_client, prices, hours; client = the name searched for find_client; for prices "
+    "items = the service names asked, as written, empty for the whole list; for hours day = mon, tue, wed, thu, fri, "
+    "sat or sun if one weekday is asked, else null; asking what is currently charged or open is a question, not "
+    "setup_change); read_notes (show saved "
     "notes); chat (greeting or thanks); unclear. confidence is 0 to 1. If OPEN_DRAFT is true a bare answer to the draft's "
     "question is setup_change. Use unclear when unsure.")
 

@@ -14,6 +14,7 @@ from .audit import audit
 from .scheduling import local
 
 MIN_CONFIDENCE = 0.5
+_DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 
 def route(tools: Toolbox, text: str, task_summary: str = "", open_draft: bool = False) -> OwnerIntent:
@@ -88,6 +89,21 @@ def _business_question(tools, item, intent) -> bool:
         hit = [c for c in st.list_clients() if term in (c.name or "").lower() or term in c.email.lower()]
         text = OT.query_answer(f'Clients matching "{OT.esc(intent.client, 40)}": {len(hit)}',
                                [f"{c.name or '-'} - {c.email}" for c in hit[:5]] or ["No match."])
+    elif q == "prices":
+        lines, found = [], []
+        for it in [x for x in intent.items if (x or "").strip()][:15] or [s.name for s in cfg.services]:
+            s = cfg.find_service(it)
+            lines.append(f"{s.name} - {cfg.currency} {s.price:,.0f}" if s else f"{OT.esc(it, 40)}: not on your price list")
+            if s:
+                found.append(s.price)
+        if len(found) > 1 and len(found) == len(lines) and intent.items:
+            lines.append(f"Total - {cfg.currency} {sum(found):,.0f}")
+        text = OT.query_answer("Prices", lines)
+    elif q == "hours":
+        days = list(zip(_DAYS, ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")))
+        lines = [f"{lab}: " + (", ".join(f"{r.open}-{r.close}" for r in cfg.hours.get(d, [])) or "closed")
+                 for d, lab in days if intent.day in (None, d)]
+        text = OT.query_answer("Opening hours", lines)
     else:
         return False
     audit(tools, item, "owner_business_question", "store.read", f"{q}", "read-only answer computed in code")

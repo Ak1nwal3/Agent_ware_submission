@@ -264,6 +264,8 @@ def _cancel(ctx: A.Ctx, cls: Classification, ext: Extraction, d: Decision) -> Ou
         _upd(ctx, b)
     except Exception:
         ctx.alert(f"The booking of {ctx.who} was removed from the calendar but my records could not be updated.")
+    else:
+        A.sync_client_row(ctx, b.client_id)
     if (r := _send_or_result(ctx, subject, body, "Cancellation confirmation")) is not None:
         if r.outcome == "paused":  # other failures were already alerted in _send_or_result
             ctx.alert(f"The booking of {ctx.who} ({b.service}) was cancelled, but the confirmation email was held by Pause. "
@@ -332,9 +334,11 @@ def move_booking(ctx: A.Ctx, b: Booking, svc, slot, subject: str, body: str, cli
         b.start, b.end, b.status, b.reminder_sent = start, end, status, reminder
         _upd(ctx, b)
 
+    stored = True
     try:
         store_row(slot[0], slot[1], "moved", False)  # reminder fires again for the new time
     except Exception:
+        stored = False
         ctx.alert(f"The booking of {ctx.who} was moved on the calendar but my records could not be updated.")
     if (r := _send_or_result(ctx, subject, body, "Reschedule confirmation")) is not None:
         def back() -> bool:
@@ -356,6 +360,8 @@ def move_booking(ctx: A.Ctx, b: Booking, svc, slot, subject: str, body: str, cli
             ctx.alert(f"Confirmation to {ctx.who} was not sent and the event for {b.service} could not be moved back. "
                       "Please check the calendar.", "Reschedule failed")
         return ActResult(outcome="failed", detail=r.detail if rolled else "send failed; rollback failed")
+    if stored:  # after the send succeeded, so a rolled-back move never reaches the sheet
+        A.sync_client_row(ctx, b.client_id)
     A._label(ctx, "backoffice/reschedule")
     A._mark_read(ctx)
     if notify:

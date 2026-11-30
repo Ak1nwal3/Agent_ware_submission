@@ -577,6 +577,7 @@ class FakeService:
     def __init__(self):
         self.calls = []
         self.fail = False
+        self.existing = ["Quotes", "Invoices & Receipts", "Weekly", "Clients"]  # tabs reported by spreadsheets().get
 
     def spreadsheets(self):
         return self
@@ -594,6 +595,8 @@ class FakeService:
                 outer.calls.append((name, kw))
                 if name == "create":
                     return {"spreadsheetId": f"SID{sum(1 for c in outer.calls if c[0] == 'create')}"}
+                if name == "get":
+                    return {"sheets": [{"properties": {"title": t}} for t in outer.existing]}
                 if name == "append":
                     return {"updates": {"updatedRange": f"{kw['range'].split('!')[0].strip(chr(39))}!A12:G12"}}
                 return {}
@@ -605,6 +608,12 @@ class FakeService:
     def append(self, **kw):
         return self._do("append", kw)
 
+    def get(self, **kw):
+        return self._do("get", kw)
+
+    def batchUpdate(self, **kw):
+        return self._do("batchUpdate", kw)
+
     def update(self, **kw):
         return self._do("update", kw)
 
@@ -615,6 +624,8 @@ class FakeService:
 @pytest.fixture
 def noenv(monkeypatch):
     monkeypatch.delenv("SHEETS_ID", raising=False)
+    from backoffice.tools import sheets as sh
+    sh._TABS_OK.clear()  # process-wide cache of known tabs must not leak between tests
 
 
 def test_1_creates_once_with_tabs_headers_and_reuses(noenv):
@@ -622,7 +633,7 @@ def test_1_creates_once_with_tabs_headers_and_reuses(noenv):
     ref = GoogleSheetsClient(svc, store).append_row("quotes", ["a"])
     assert svc.names() == ["create", "append"] and ref == "Quotes!A12:G12"
     body = svc.calls[0][1]["body"]
-    assert [s["properties"]["title"] for s in body["sheets"]] == ["Quotes", "Invoices & Receipts", "Weekly"]
+    assert [s["properties"]["title"] for s in body["sheets"]] == ["Quotes", "Invoices & Receipts", "Weekly", "Clients"]
     for s in body["sheets"]:
         assert s["data"][0]["rowData"][0]["values"]  # header row
     assert store.kv_get("sheets_id") == "SID1" and "SID1" in store.kv_get("sheets_url")
@@ -630,19 +641,19 @@ def test_1_creates_once_with_tabs_headers_and_reuses(noenv):
     assert svc.names().count("create") == 1 and svc.calls[-1][1]["spreadsheetId"] == "SID1"
 
 
-def test_2_env_wins_and_tab_map_and_unknown_tab(monkeypatch):
+def test_2_env_wins_and_tab_map_and_unknown_tab(noenv, monkeypatch):
     store, svc = SqliteStore(":memory:"), FakeService()
     store.kv_set("sheets_id", "KV")
     monkeypatch.setenv("SHEETS_ID", "ENV")
     c = GoogleSheetsClient(svc, store)
     for tab, title in (("quotes", "Quotes"), ("invoices", "Invoices & Receipts"), ("receipts", "Invoices & Receipts"),
-                       ("report", "Weekly")):
+                       ("report", "Weekly"), ("clients", "Clients")):
         c.append_row(tab, ["x"])
-        kw = svc.calls[-1][1]
+        kw = [c for c in svc.calls if c[0] == "append"][-1][1]
         assert kw["spreadsheetId"] == "ENV" and kw["range"].startswith(f"'{title}'!")
     n = len(svc.calls)
     with pytest.raises(ValueError):
-        c.append_row("clients", ["x"])
+        c.append_row("nonsense", ["x"])
     assert len(svc.calls) == n and "create" not in svc.names()
 
 

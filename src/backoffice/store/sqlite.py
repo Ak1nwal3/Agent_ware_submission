@@ -151,6 +151,9 @@ class SqliteStore:
         old = self.get_thread(t.gmail_thread_id)
         if old:
             t.id = old.id
+            # rule 7 monotonic: a stale write must not clear "no" or lower the follow-up count
+            t.client_said_no = t.client_said_no or old.client_said_no
+            t.follow_ups_sent = max(t.follow_ups_sent, old.follow_ups_sent)
             self._update("threads", t)
             return t.id
         return self._insert("threads", t, t.gmail_thread_id)
@@ -163,6 +166,10 @@ class SqliteStore:
         r = self._all("clients", Client, "WHERE key=?", (c.email.lower(),))
         if r:
             c.id = r[0].id
+            # blank incoming fields must not wipe stored values (e.g. sheets_row -> duplicate sheet rows)
+            for f in ("name", "phone", "notes", "sheets_row"):
+                if not getattr(c, f):
+                    setattr(c, f, getattr(r[0], f))
             self._update("clients", c)
             return c.id
         return self._insert("clients", c, c.email.lower())

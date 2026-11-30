@@ -1,4 +1,4 @@
-"""Sheets records client. Append/update only: no delete, clear or batchUpdate exists here.
+"""Sheets records client. Append/update only: no delete or clear exists; batchUpdate is used solely for additive addSheet.
 Pause is enforced by GuardedSheets (also covers the first-use spreadsheet create, which runs inside append)."""
 from __future__ import annotations
 
@@ -10,15 +10,17 @@ import threading
 
 log = logging.getLogger(__name__)
 
-TABS = {"quotes": "Quotes", "invoices": "Invoices & Receipts", "receipts": "Invoices & Receipts", "report": "Weekly"}
+TABS = {"quotes": "Quotes", "invoices": "Invoices & Receipts", "receipts": "Invoices & Receipts", "report": "Weekly", "clients": "Clients"}
 HEADERS = {
     "Quotes": ["Date", "Quote", "Client", "Items", "Total", "Status", "Thread"],
     "Invoices & Receipts": ["Logged", "Type", "Vendor", "Amount", "Currency", "Document date", "Invoice no.", "Sender",
                             "Message id"],
-    "Weekly": ["Week", "Report"],
+    "Weekly": ["Week of", "Bookings", "Quotes sent", "Quotes won", "Documents", "Open issues"],
+    "Clients": ["Name", "Email", "Bookings", "Last visit", "Services", "Updated"],
 }
 _CAP = 300
 _CREATE_LOCK = threading.Lock()
+_TABS_OK: set = set()  # (spreadsheet id, title) known to exist
 _LEAD = "".join(chr(c) for c in range(33)) + "\x7f\xa0​﻿"
 
 
@@ -73,6 +75,7 @@ class GoogleSheetsClient:
                     for t in HEADERS]}
         made = self._svc.spreadsheets().create(body=body).execute()
         sid = made["spreadsheetId"]
+        _TABS_OK.update((sid, t) for t in HEADERS)
         if self._store:
             self._store.kv_set("sheets_id", sid)
             self._store.kv_set("sheets_url", made.get("spreadsheetUrl")
@@ -85,9 +88,26 @@ class GoogleSheetsClient:
             raise ValueError(f"unsupported sheet tab: {tab}")
         return TABS[tab]
 
+    def _ensure_tab(self, sid: str, title: str) -> None:
+        """Add a missing known tab (+ headers) to an existing spreadsheet. Additive only."""
+        if (sid, title) in _TABS_OK:
+            return
+        with _CREATE_LOCK:
+            if (sid, title) in _TABS_OK:
+                return
+            meta = self._svc.spreadsheets().get(spreadsheetId=sid, fields="sheets.properties.title").execute()
+            if title not in [x["properties"]["title"] for x in meta.get("sheets", [])]:
+                self._svc.spreadsheets().batchUpdate(
+                    spreadsheetId=sid, body={"requests": [{"addSheet": {"properties": {"title": title}}}]}).execute()
+                self._svc.spreadsheets().values().update(
+                    spreadsheetId=sid, range=f"{_q(title)}!A1", valueInputOption="RAW",
+                    body={"values": [HEADERS[title]]}).execute()
+            _TABS_OK.add((sid, title))
+
     def append_row(self, tab, row) -> str:
         title = self._title(tab)
         sid = self._sheet_id()
+        self._ensure_tab(sid, title)
         res = self._svc.spreadsheets().values().append(
             spreadsheetId=sid, range=f"{_q(title)}!A1", valueInputOption="RAW", insertDataOption="INSERT_ROWS",
             body={"values": [[_cell(c) for c in row]]}).execute()
