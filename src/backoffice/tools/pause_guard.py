@@ -70,6 +70,22 @@ class GuardedCalendar(_Paused):
         self._created.discard(event_id)
 
 
+class GuardedDocs(_Paused):
+    def __init__(self, inner, store):
+        self._i, self._store = inner, store
+
+    def create_doc(self, title) -> str:
+        self._pause()
+        return self._i.create_doc(title)
+
+    def append(self, doc_id, heading, text) -> None:
+        self._pause()
+        self._i.append(doc_id, heading, text)
+
+    def read_recent(self, doc_id, n: int = 5):
+        return self._i.read_recent(doc_id, n)  # read only: no pause check
+
+
 class GuardedSheets(_Paused):
     def __init__(self, inner, store):
         self._i, self._store = inner, store

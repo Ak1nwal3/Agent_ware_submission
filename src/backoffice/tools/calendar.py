@@ -15,8 +15,8 @@ class GoogleCalendarClient:
     def __init__(self, cfg: BusinessConfig, service=None, calendar_id: str | None = None):
         if service is None:
             from googleapiclient.discovery import build
-            from .google_auth import get_credentials
-            service = build("calendar", "v3", credentials=get_credentials(), cache_discovery=False)
+            from .google_auth import BASE_SCOPES, get_credentials
+            service = build("calendar", "v3", credentials=get_credentials(BASE_SCOPES), cache_discovery=False)
         self._svc, self._cfg = service, cfg
         self._cal = calendar_id or os.environ.get("GOOGLE_CALENDAR_ID", "primary")
         self._tz = ZoneInfo(cfg.timezone)

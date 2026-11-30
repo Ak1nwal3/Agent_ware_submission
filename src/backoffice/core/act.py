@@ -12,7 +12,7 @@ from backoffice.contracts.pipeline import InboundItem, OutboundAction, Toolbox
 from backoffice.contracts.tools import ActionBlocked, CalendarEvent
 
 from .audit import audit
-from . import owner_text as OT
+from . import owner_focus, owner_text as OT
 from .owner_text import safe_text  # noqa: F401  (re-exported)
 from .scheduling import clean_name
 
@@ -27,6 +27,7 @@ class Ctx:
     owner_alert: str | None = None
     holding_note: str = ""  # code: "" | "already" | "failed: <reason>"
     holding_sent: bool = False
+    owner_res: Any = None  # SendResult of the last owner message (its sid maps swipe-replies to tasks)
 
     @property
     def who(self) -> str:
@@ -57,7 +58,7 @@ class Ctx:
     def to_owner(self, text: str) -> None:
         self.owner_alert = text
         try:
-            self.call("owner.send", lambda: self.tools.owner.send_to_owner(text), {"text": text}, "owner alert")
+            self.owner_res = self.call("owner.send", lambda: self.tools.owner.send_to_owner(text), {"text": text}, "owner alert")
         except Exception:
             pass  # already audited; nothing more we can do
 
@@ -183,6 +184,9 @@ def act_ask_owner(ctx: Ctx, decision: Decision, cls: Classification, ext: Extrac
            and not {"unknown_item", "invalid_date"} & set(ctx.flags))
     ctx.to_owner(OT.approval_request(t.config, aid, cls.type, it.sender, ext, ctx.flags, why, snippet,
                                      ctx.holding_note, can, picked is not None))
+    r = ctx.owner_res
+    if getattr(r, "status", "") == "sent":  # queued sends have no sid: swipe falls back to focus/ids
+        owner_focus.remember_sid(t.store, getattr(r, "message_id", ""), aid)
     _label(ctx, "backoffice/needs-owner")
     return ActResult(outcome="asked_owner", approval_id=aid, detail=why)
 

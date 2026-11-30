@@ -101,6 +101,54 @@ class SelfCheckResult(BaseModel):
         return cls(issues=[reason])  # all False -> passed is False
 
 
+BusinessQuery = Literal["bookings_today", "bookings_this_week", "next_booking", "pending_count",
+                        "client_count", "find_client"]
+
+
+class EmailCustomersPlan(BaseModel):
+    service: str | None = None  # resolved by code against the config; never a recipient or price
+    note: str = ""  # at most 2 neutral sentences, no amounts
+
+    @classmethod
+    def unclear(cls) -> "EmailCustomersPlan":
+        return cls()
+
+
+class OwnerIntent(BaseModel):
+    """Router for owner free text. Selects a handler only; carries text, never recipients, prices or config."""
+    kind: Literal["task_reply", "setup_change", "email_customers", "add_note", "research",
+                  "business_question", "read_notes", "chat", "unclear"] = "unclear"
+    confidence: float = Field(0.0, ge=0, le=1)
+    text: str = ""  # note text / research question / edit text
+    query: BusinessQuery | None = None
+    client: str | None = None
+    plan: EmailCustomersPlan | None = None
+    task_action: Literal["approve", "reject", "edit"] | None = None
+
+    @classmethod
+    def unclear(cls, reason: str = "invalid or missing LLM output") -> "OwnerIntent":
+        return cls(kind="unclear", confidence=0.0)
+
+
+class ResearchSource(BaseModel):
+    title: str = ""
+    url: str = ""
+
+    @classmethod
+    def unclear(cls) -> "ResearchSource":
+        return cls()
+
+
+class ResearchResult(BaseModel):
+    """Web research output. Untrusted DATA: never reaches the customer pipeline, config or recipients."""
+    answer: str = ""
+    sources: list[ResearchSource] = []
+
+    @classmethod
+    def unclear(cls) -> "ResearchResult":
+        return cls()
+
+
 class ActResult(BaseModel):
     """Step 4 outcome."""
     outcome: Literal["acted", "asked_owner", "clarified", "ignored", "paused", "failed"]

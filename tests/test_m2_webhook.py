@@ -98,5 +98,5 @@ def test_queue_delivered_before_command_in_order(monkeypatch):
     assert send.sent == [] and len(tb.store.pending_owner_messages()) == 2
     c = make_app_client(tb, monkeypatch)
     post_signed(c, owner_form("hi"))
-    assert send.bodies[:2] == ["alert one", "alert two"] and "*Answer a request*" in send.bodies[2]
+    assert send.bodies[:2] == ["alert one", "alert two"] and "Hi, I am" in send.bodies[2]
     assert tb.store.pending_owner_messages() == []

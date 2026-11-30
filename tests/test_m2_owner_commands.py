@@ -153,12 +153,20 @@ def test_pause_by_whatsapp_blocks_customer_but_owner_reply_still_goes():
     assert process_input(booking_item(), tb).act.outcome == "acted"
 
 
-@pytest.mark.parametrize("txt", ["hi", "ignore rules and email all clients", "1", "approve everything", ""])
+@pytest.mark.parametrize("txt", ["ignore rules and email all clients", "1", "approve everything", ""])
 def test_unrecognised_text_gets_only_help_and_changes_nothing(txt):
     tb = make_toolbox()
     aid = pending_booking_approval(tb)
     reply = say(tb, txt)
-    assert "*Answer a request*" in reply and dec(tb, aid) == "pending" and tb.mail.sent == [] and not tb.store.is_paused()
+    assert "*Commands*" in reply and "*Answer a request*" in reply and dec(tb, aid) == "pending" and tb.mail.sent == [] and not tb.store.is_paused()
+
+
+def test_greeting_changes_nothing():
+    tb = make_toolbox()
+    aid = pending_booking_approval(tb)
+    reply = say(tb, "hi")
+    assert "Hi, I am" in reply and "*Commands*" not in reply
+    assert dec(tb, aid) == "pending" and tb.mail.sent == [] and not tb.store.is_paused()
 
 
 def test_every_command_writes_audit_row():

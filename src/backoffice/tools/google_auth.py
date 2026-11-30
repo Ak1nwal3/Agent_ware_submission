@@ -7,7 +7,18 @@ from dotenv import load_dotenv
 
 load_dotenv(dotenv_path='.env')
 
-SCOPES = ["https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/calendar"]
+BASE_SCOPES = ["https://www.googleapis.com/auth/gmail.modify", "https://www.googleapis.com/auth/calendar"]
+SCOPES = BASE_SCOPES + ["https://www.googleapis.com/auth/documents"]  # full list; consent script + Docs
+
+
+def _saved_scopes(token_file: str) -> set[str]:
+    # Only the scope list is read from the token file; nothing from it is printed or logged.
+    import json
+    try:
+        with open(token_file, encoding="utf-8") as f:
+            return set(json.load(f).get("scopes") or [])
+    except Exception:
+        return set()
 
 
 def get_credentials(scopes: list[str] | None = None):
@@ -17,7 +28,11 @@ def get_credentials(scopes: list[str] | None = None):
 
     scopes = scopes or SCOPES
     token_file = os.getenv("GOOGLE_TOKEN_FILE")
-    creds = Credentials.from_authorized_user_file(token_file, scopes) if os.path.exists(token_file) else None
+    creds = None
+    saved = _saved_scopes(token_file) if os.path.exists(token_file) else set()
+    if set(scopes) <= saved:  # superset OK; missing requested scope -> re-consent
+        # load with the saved scopes so a refresh rewrite never drops scopes (e.g. Docs) from the token
+        creds = Credentials.from_authorized_user_file(token_file, sorted(saved))
     if creds and creds.valid:
         return creds
     if creds and creds.expired and creds.refresh_token:

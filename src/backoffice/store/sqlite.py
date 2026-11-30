@@ -71,6 +71,18 @@ class SqliteStore:
             self._db.execute("INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)", (k, v))
             self._db.commit()
 
+    def kv_get(self, k: str) -> str | None:
+        return self._kv_get(k)
+
+    def kv_set(self, k: str, v: str) -> None:
+        self._kv_set(k, v)
+
+    def list_clients(self) -> list[Client]:
+        return self._all("clients", Client)
+
+    def list_threads(self) -> list[Thread]:
+        return self._all("threads", Thread)
+
     # -- audit (append-only: no update/delete method exists)
     def append_audit(self, row: AuditRow) -> int:
         row = row.model_copy(update={f: _redact(getattr(row, f)) for f in

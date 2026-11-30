@@ -25,8 +25,8 @@ class GmailClient:
     def __init__(self, service=None):
         if service is None:
             from googleapiclient.discovery import build
-            from .google_auth import get_credentials
-            service = build("gmail", "v1", credentials=get_credentials(), cache_discovery=False)
+            from .google_auth import BASE_SCOPES, get_credentials
+            service = build("gmail", "v1", credentials=get_credentials(BASE_SCOPES), cache_discovery=False)
         self._users = service.users()
         self._labels: dict[str, str] = {}
         self._me: str | None = None

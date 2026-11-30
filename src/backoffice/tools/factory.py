@@ -5,8 +5,9 @@ import os
 from ..channels.console_owner import ConsoleOwnerChannel
 from ..channels.twilio_whatsapp import TwilioOwnerChannel
 from .calendar import GoogleCalendarClient
+from .docs import GoogleDocsClient
 from .gmail import GmailClient
-from .pause_guard import GuardedCalendar, GuardedMail, GuardedSheets
+from .pause_guard import GuardedCalendar, GuardedDocs, GuardedMail, GuardedSheets
 from .sheets import NullSheets
 
 
@@ -14,6 +15,11 @@ def build_tools(cfg, store, clock):
     return (GuardedMail(GmailClient(), store, cfg, clock),
             GuardedCalendar(GoogleCalendarClient(cfg), store),
             GuardedSheets(NullSheets(), store))
+
+
+def build_docs(cfg, store, clock):
+    """Doc ids (NOTES_DOC_ID / RESEARCH_DOC_ID env, else kv + create-on-first-use) are resolved by core."""
+    return GuardedDocs(GoogleDocsClient(), store)
 
 
 def build_owner_channel(cfg, store, clock):

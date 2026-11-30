@@ -3,9 +3,12 @@ There is deliberately NO delete method on MailClient and NO generic HTTP/egress 
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from typing import Literal, Protocol, TypeVar
+from typing import TYPE_CHECKING, Literal, Protocol, TypeVar
 
 from pydantic import BaseModel
+
+if TYPE_CHECKING:
+    from .llm_steps import ResearchResult
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -92,6 +95,7 @@ class OwnerInbound(BaseModel):
     body: str = ""
     media: list[MediaItem] = []
     received_at: datetime
+    replied_to_sid: str = ""  # Twilio OriginalRepliedMessageSid (swipe-reply), "" if none
 
 
 class SendResult(BaseModel):
@@ -111,12 +115,20 @@ class OwnerChannel(Protocol):
     def deliver_queue(self) -> int: ...  # called when the owner next messages; returns count delivered
 
 
+class DocsClient(Protocol):
+    """Google Docs workspace (Notes, Research). Wrapped by pause_guard: append/create_doc check pause."""
+    def create_doc(self, title: str) -> str: ...  # returns doc id
+    def append(self, doc_id: str, heading: str, text: str) -> None: ...
+    def read_recent(self, doc_id: str, n: int = 5) -> list[str]: ...  # last n entries, oldest first
+
+
 class LLM(Protocol):
     """Model names come from env vars inside the implementation."""
     def complete(self, system: str, user: str, schema: type[T], images: list[MediaItem] | None = None) -> T: ...
     # complete() returns schema.unclear() when the model output is invalid and the schema has one;
     # otherwise raises LLMInvalidOutput. Callers must never act on an exception path.
     def transcribe(self, audio: MediaItem) -> str: ...
+    def research(self, question: str) -> "ResearchResult": ...  # web search; raises on failure; owner-only
 
 
 class LLMInvalidOutput(Exception):

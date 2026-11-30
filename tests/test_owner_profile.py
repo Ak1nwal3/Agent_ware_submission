@@ -7,6 +7,7 @@ import pytest
 from fakes import NOW, OWNER, make_app_client, make_toolbox, make_twilio_toolbox, owner_form, post_signed
 
 from backoffice.contracts.config import ConfigExtraction, Service, ServiceDraft
+from backoffice.contracts.llm_steps import OwnerIntent
 from backoffice.contracts.tools import MediaItem, OwnerInbound
 from backoffice.core import owner_text as OT
 from backoffice.core.owner_commands import handle_owner_message as owner_cmd
@@ -48,7 +49,7 @@ def test_owner_number_masked():
 def test_profile_reflects_config_after_approved_price_change():
     tb = make_toolbox({ConfigExtraction: ConfigExtraction(
         services=[ServiceDraft(name="Braids", price=16000, duration_min=180, confidence=0.95)],
-        hours=[], questions=[])})
+        hours=[], questions=[]), OwnerIntent: OwnerIntent(kind="setup_change", confidence=0.9)})
     assert "Draft 1" in say(tb, "Braids now 16000")[-1]
     say(tb, "1 1")
     m = say(tb, "profile")[0]
@@ -91,7 +92,7 @@ def test_non_owner_via_signed_webhook_gets_no_profile(monkeypatch):
 
 
 def test_help_lists_profile_and_undo():
-    h = OT.help_text([])
+    h = OT.commands()
     assert "*profile*" in h and "*undo*" in h
 
 

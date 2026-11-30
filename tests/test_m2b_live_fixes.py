@@ -348,10 +348,13 @@ def test_22_template_snapshots():  # criterion 22
     assert OT.command_failed() == "\u274c *Command failed*\nNothing was changed."
     assert OT.alert("Booking failed", "details") == "\u26a0\ufe0f *Booking failed*\n\ndetails"
     assert OT.triage("email m9", "a summary") == "\U0001F4CB *Triage* - email m9\n\na summary"
-    assert OT.help_text([12, 13]) == (
-        "\U0001F44B *Back-office assistant*\n\n*Answer a request*\n*<id> 1* Approve\n"
-        "*<id> 2 your text* Edit - sends your text\n*<id> 3* Reject\n\n*Control*\n*pause* - stop all sending\n"
-        "*resume* - start again\n*profile* - show your business setup\n*undo* - revert the last setup change\n\n*Waiting for you:* #12, #13")
+    c = OT.commands()
+    for want in ("*12 1*", "*12 2 ", "*12 3*", "*pending*", "*pause*", "*resume*", "*profile*", "*undo*"):
+        assert want in c, want
+    assert "Waiting for you" not in c and "did not understand" not in c
+    g2, g1, g0 = OT.greeting(CFG, 2), OT.greeting(CFG, 1), OT.greeting(CFG, 0)
+    assert g2.endswith("You have 2 tasks - send *pending* to go through them.") and "#" not in g2
+    assert g1.endswith("You have 1 task - send *pending* to go through them.") and "You have" not in g0
     ext = Extraction(service="Cornrows", requested_start=D(11, 30, 10, 0))
     assert OT.approval_request(CFG, 7, "booking", "ada@example.org", ext, ["price_mismatch"], "x", "hello", "", True) == (
         "\U0001F514 *Approval #7* - needs you\n\n*From:* ada@example.org\n*Wants:* Cornrows (90 min) - NGN 8,000\n"
@@ -365,11 +368,15 @@ def test_22_template_snapshots():  # criterion 22
 def test_23_help_greetings_and_unknown_text():  # criterion 23
     tb = make_toolbox()
     aid = pending_booking_approval(tb)
-    for g in ("hi", "Help", "?", "HELLO"):
+    for g in ("hi", "HELLO"):
         r = say(tb, g)
-        assert "*Answer a request*" in r and "did not understand" not in r and f"#{aid}" in r
+        assert "Hi, I am" in r and tb.config.business_name in r and "You have 1 task - send *pending* to go through them." in r
+        assert f"#{aid}" not in r and "did not understand" not in r
+    for g in ("Help", "?"):
+        r = say(tb, g)
+        assert "*Commands*" in r and "*Answer a request*" in r and f"#{aid}" not in r and "did not understand" not in r
     r = say(tb, "banana")
-    assert 'I did not understand "banana".' in r and f"#{aid}" in r
+    assert 'I did not understand "banana".' in r and "*Commands*" in r
     assert tb.store.get_approval(aid).decision == "pending" and tb.mail.sent == []
 
 

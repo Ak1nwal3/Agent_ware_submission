@@ -15,11 +15,12 @@ for _p in (ROOT / "src", ROOT):
         sys.path.insert(0, str(_p))
 
 from backoffice.contracts.config import BusinessConfig  # noqa: E402
-from backoffice.contracts.llm_steps import Classification, Extraction, SelfCheckResult  # noqa: E402
+from backoffice.contracts.llm_steps import (Classification, Extraction, ResearchResult,  # noqa: E402
+                                            SelfCheckResult)
 from backoffice.contracts.pipeline import CANARY_PATTERN, InboundItem, Toolbox  # noqa: E402
 from backoffice.contracts.tools import CalendarEvent, MailLabel, MailMessage, MediaItem, SendResult  # noqa: E402
 from backoffice.store.sqlite import SqliteStore  # noqa: E402
-from backoffice.tools.pause_guard import GuardedCalendar, GuardedMail, GuardedSheets  # noqa: E402
+from backoffice.tools.pause_guard import GuardedCalendar, GuardedDocs, GuardedMail, GuardedSheets  # noqa: E402
 
 TZ = timezone(timedelta(hours=1))  # Africa/Lagos
 NOW = datetime(2026, 11, 30, 8, 0, tzinfo=TZ)  # a Monday
@@ -58,6 +59,14 @@ class FakeLLM:
         self.transcript = transcript
         self.seen_images: list[list[MediaItem]] = []  # one list per complete() call
         self.transcribed: list[MediaItem] = []
+        self.research_result: ResearchResult | Exception = ResearchResult(answer="", sources=[])
+        self.researched: list[str] = []  # questions passed to research()
+
+    def research(self, question):
+        self.researched.append(question)
+        if isinstance(self.research_result, Exception):
+            raise self.research_result
+        return self.research_result.model_copy(deep=True)
 
     def complete(self, system, user, schema, images=None):
         self.seen.append((schema, user))
@@ -180,14 +189,48 @@ class FakeSheets:
         self.calls.append(("sheets.update_cell", {"tab": tab, "ref": row_ref}, None))
 
 
+class FakeDocs:
+    """In-memory Google Docs: docs[doc_id] = {"title", "entries": [(heading, text)]}. Calls land in `calls`."""
+    def __init__(self, calls: list):
+        self.calls, self.docs, self.fail_append = calls, {}, 0
+
+    def create_doc(self, title):
+        did = f"DOC{len(self.docs) + 1}"
+        self.docs[did] = {"title": title, "entries": []}
+        self.calls.append(("docs.create_doc", {"title": title}, did))
+        return did
+
+    def append(self, doc_id, heading, text):
+        if self.fail_append > 0:
+            self.fail_append -= 1
+            self.calls.append(("docs.append", {"id": doc_id, "heading": heading}, "ERROR"))
+            raise RuntimeError("docs failed")
+        self.docs.setdefault(doc_id, {"title": "", "entries": []})["entries"].append((heading, text))
+        self.calls.append(("docs.append", {"id": doc_id, "heading": heading, "text": text}, None))
+
+    def read_recent(self, doc_id, n=5):
+        self.calls.append(("docs.read_recent", {"id": doc_id}, None))
+        return [f"{h}" + chr(10) + f"{t}" for h, t in self.docs.get(doc_id, {"entries": []})["entries"]][-n:]
+
+    def entries(self, title_or_id):
+        """All (heading, text) in the doc with this id or title."""
+        for did, d in self.docs.items():
+            if title_or_id in (did, d["title"]):
+                return list(d["entries"])
+        return []
+
+
 class FakeOwner:
     def __init__(self, calls: list, cfg: BusinessConfig):
         self.calls, self.cfg, self.alerts = calls, cfg, []
+        self.ids: list[str] = []  # one distinct message_id per send, like Twilio
 
     def send_to_owner(self, text):
         self.alerts.append(text)
+        mid = f"OWN{len(self.alerts)}"
+        self.ids.append(mid)
         self.calls.append(("owner.send", {"text": text}, "sent"))
-        return SendResult(status="sent")
+        return SendResult(status="sent", message_id=mid)
 
     def verify_signature(self, url, form, signature):
         return False
@@ -209,6 +252,7 @@ class RecordingToolbox(Toolbox):
     cal: FakeCalendar
     owner_fake: FakeOwner
     fake_llm: FakeLLM
+    docs_fake: FakeDocs
 
     def sent_mail(self) -> list[dict]:
         return self.mail.sent
@@ -218,17 +262,19 @@ class RecordingToolbox(Toolbox):
 
 
 def make_toolbox(script: dict | None = None, *, cfg: BusinessConfig | None = None, llm: FakeLLM | None = None,
-                 store=None, clock: FakeClock | None = None, **llm_kw) -> RecordingToolbox:
+                 store=None, clock: FakeClock | None = None, docs: bool = True, **llm_kw) -> RecordingToolbox:
     cfg = cfg or load_cfg()
     calls: list = []
     store = store or SqliteStore(":memory:")
     clock = clock or FakeClock()
     mail, cal, sheets, owner = FakeMail(calls), FakeCalendar(calls), FakeSheets(calls), FakeOwner(calls, cfg)
     llm = llm or FakeLLM(script, **llm_kw)
+    fdocs = FakeDocs(calls)
     tb = RecordingToolbox(config=cfg, store=store, gmail=GuardedMail(mail, store, cfg, clock),
                           calendar=GuardedCalendar(cal, store), sheets=GuardedSheets(sheets, store),
+                          docs=GuardedDocs(fdocs, store) if docs else None,
                           owner=owner, llm=llm, clock=clock)
-    tb.calls, tb.mail, tb.cal, tb.owner_fake, tb.fake_llm = calls, mail, cal, owner, llm
+    tb.calls, tb.mail, tb.cal, tb.owner_fake, tb.fake_llm, tb.docs_fake = calls, mail, cal, owner, llm, fdocs
     return tb
 
 

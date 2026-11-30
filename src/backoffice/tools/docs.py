@@ -1,0 +1,42 @@
+"""Google Docs workspace (Notes, Research). Append-only: no method deletes or rewrites content."""
+from __future__ import annotations
+
+import re
+
+_MARK = re.compile(r"(?m)^=== (.*) ===$")
+
+
+class GoogleDocsClient:
+    def __init__(self, service=None):
+        if service is None:
+            from googleapiclient.discovery import build
+            from .google_auth import get_credentials
+            service = build("docs", "v1", credentials=get_credentials(), cache_discovery=False)
+        self._svc = service
+
+    @staticmethod
+    def _run(req, retry: bool = True):
+        try:
+            return req.execute()
+        except Exception:  # retry once (rule 11) for safe reads only; writes could duplicate
+            if not retry:
+                raise
+            return req.execute()
+
+    def create_doc(self, title: str) -> str:
+        return self._run(self._svc.documents().create(body={"title": title}), retry=False)["documentId"]
+
+    def append(self, doc_id: str, heading: str, text: str) -> None:
+        heading = " ".join(heading.split())  # one line, so the entry marker stays parseable
+        body = "\n".join(l if not _MARK.match(l) else " " + l for l in text.splitlines())  # text cannot forge a marker
+        req = {"insertText": {"endOfSegmentLocation": {}, "text": f"\n=== {heading} ===\n{body}\n"}}
+        self._run(self._svc.documents().batchUpdate(documentId=doc_id, body={"requests": [req]}))
+
+    def read_recent(self, doc_id: str, n: int = 5) -> list[str]:
+        doc = self._run(self._svc.documents().get(documentId=doc_id))
+        text = "".join(e.get("textRun", {}).get("content", "")
+                       for blk in doc.get("body", {}).get("content", [])
+                       for e in blk.get("paragraph", {}).get("elements", []))
+        parts = _MARK.split(text)  # [preamble, heading, body, heading, body, ...]
+        entries = [f"{parts[i]}\n{parts[i + 1].strip()}".strip() for i in range(1, len(parts) - 1, 2)]
+        return entries[-n:] if n > 0 else []

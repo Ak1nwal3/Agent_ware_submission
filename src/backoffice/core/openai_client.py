@@ -5,6 +5,7 @@ import base64
 import os
 import subprocess
 
+from backoffice.contracts.llm_steps import ResearchResult, ResearchSource
 from backoffice.contracts.tools import LLMInvalidOutput, MediaItem, T
 
 _EXT = {"audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/amr": "amr",
@@ -58,3 +59,18 @@ class OpenAILLM:
                                  input=audio.data, capture_output=True, check=True).stdout
             r = self.client.audio.transcriptions.create(model=model, file=("audio.mp3", mp3, "audio/mpeg"))
         return r.text
+
+    def research(self, question: str) -> ResearchResult:
+        """Responses API web_search. Raises on failure; the caller says "not available". https sources only."""
+        from .prompts import RESEARCH_SYSTEM
+        r = self.client.responses.create(model=os.environ["OPENAI_MODEL"], tools=[{"type": "web_search"}],
+                                         instructions=RESEARCH_SYSTEM, input=question)
+        seen: dict[str, str] = {}
+        for out in getattr(r, "output", None) or []:
+            for part in getattr(out, "content", None) or []:
+                for a in getattr(part, "annotations", None) or []:
+                    url = getattr(a, "url", "") or ""
+                    if getattr(a, "type", "") == "url_citation" and url.startswith("https://"):
+                        seen.setdefault(url, getattr(a, "title", "") or "")
+        return ResearchResult(answer=r.output_text or "",
+                              sources=[ResearchSource(title=t, url=u) for u, t in list(seen.items())[:8]])

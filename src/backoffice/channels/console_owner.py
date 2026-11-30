@@ -9,12 +9,14 @@ from ..contracts.tools import SendResult
 class ConsoleOwnerChannel:
     def __init__(self, cfg):
         self._cfg = cfg
+        self._n = 0
 
     def send_to_owner(self, text: str) -> SendResult:
         line = f"[OWNER ALERT] {text}"
         enc = getattr(sys.stdout, "encoding", None) or "utf-8"
         print(line.encode(enc, errors="replace").decode(enc), flush=True)  # emoji must not crash cp1252 consoles
-        return SendResult(status="sent")
+        self._n += 1
+        return SendResult(status="sent", message_id=f"CONSOLE{self._n}")
 
     def verify_signature(self, url, form, signature) -> bool:
         return False

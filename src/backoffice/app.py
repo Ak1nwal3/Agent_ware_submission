@@ -134,6 +134,20 @@ async def twilio_webhook(request: Request, background: BackgroundTasks):
     return Response('<?xml version="1.0" encoding="UTF-8"?><Response></Response>', media_type="text/xml")
 
 
+def _build_docs_or_none(cfg, store, clock):
+    """Docs is optional: skipped (None) unless the saved token already has the Docs scope, so
+    startup never opens a consent flow for it."""
+    try:
+        from .tools.factory import build_docs
+        from .tools.google_auth import SCOPES, _saved_scopes
+        if not set(SCOPES) <= _saved_scopes(os.getenv("GOOGLE_TOKEN_FILE") or ""):
+            raise RuntimeError("token lacks the Docs scope")
+        return build_docs(cfg, store, clock)
+    except Exception as e:  # never block or crash startup
+        print(f"Docs disabled ({type(e).__name__}): run python -m backoffice.tools.google_auth")
+        return None
+
+
 def build_toolbox():
     from dotenv import load_dotenv
     load_dotenv()
@@ -146,8 +160,9 @@ def build_toolbox():
     cfg = load_or_seed_config(store)
     clock = SystemClock(cfg.timezone)
     mail, cal, sheets = build_tools(cfg, store, clock)
+    docs = _build_docs_or_none(cfg, store, clock)
     global _tools
-    _tools = Toolbox(config=cfg, store=store, gmail=mail, calendar=cal, sheets=sheets,
+    _tools = Toolbox(config=cfg, store=store, gmail=mail, calendar=cal, sheets=sheets, docs=docs,
                    owner=build_owner_channel(cfg, store, clock), llm=OpenAILLM(), clock=clock)
     return _tools
 

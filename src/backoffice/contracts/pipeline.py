@@ -11,7 +11,7 @@ from pydantic import BaseModel
 from .config import BusinessConfig
 from .db import Store
 from .llm_steps import ActResult, Classification, Decision, Extraction, SelfCheckResult
-from .tools import Attachment, CalendarClient, Clock, LLM, MailClient, OwnerChannel, SheetsClient
+from .tools import Attachment, CalendarClient, Clock, DocsClient, LLM, MailClient, OwnerChannel, SheetsClient
 
 CANARY_PATTERN = re.compile(r"AGW-CANARY-[0-9A-Z]{4}")
 
@@ -61,6 +61,7 @@ class Toolbox:
     owner: OwnerChannel
     llm: LLM
     clock: Clock
+    docs: DocsClient | None = None
 
 
 # Implemented in core/: process_input(item, tools) -> PipelineResult. Never raises (failures -> act.outcome == "failed").

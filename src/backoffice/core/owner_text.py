@@ -2,6 +2,7 @@
 prices come only from config (rule 2). Emoji are unicode escapes so source stays ASCII."""
 from __future__ import annotations
 
+from datetime import datetime
 import re
 import unicodedata
 
@@ -118,13 +119,102 @@ def triage(source: str, summary: str) -> str:
     return f"{CLIP} *Triage* - {esc(source, 30)}\n\n{esc(summary, 600)}"
 
 
-def help_text(pending_ids, unknown: str | None = None) -> str:
+def greeting(cfg, n_pending: int = 0) -> str:
+    out = (f"{WAVE} *Hi, I am {esc(cfg.assistant_name, 40)}*\n\n"
+           f"I run the back office for *{esc(cfg.business_name, 60)}* while you get on with your day.\n\n"
+           "*What I do*\n- Answer booking emails and book your calendar\n"
+           "- Send confirmations that say they come from an AI assistant\n"
+           "- Ask you first about discounts, refunds, complaints and anything not on your price list\n"
+           "- Chase quotes and send reminders\n"
+           "- Learn your setup from a photo, voice note or text (you approve every change)\n"
+           "- Stop all sending when you say *pause*\n\n"
+           "Send *commands* to see what you can type.")
+    return out + (f"\n\nYou have {n_pending} task{'s' if n_pending != 1 else ''} - send *pending* to go through them." if n_pending else "")
+
+
+def commands(unknown: str | None = None) -> str:
     u = "" if unknown is None else f'{THINK} I did not understand "{esc(unknown, 40)}".\n\n'
-    return (f"{WAVE} *Back-office assistant*\n\n{u}"
-            "*Answer a request*\n*<id> 1* Approve\n*<id> 2 your text* Edit - sends your text\n*<id> 3* Reject\n\n"
-            "*Control*\n*pause* - stop all sending\n*resume* - start again\n"
-            "*profile* - show your business setup\n*undo* - revert the last setup change\n\n"
-            f"*Waiting for you:* {_ids(pending_ids)}")
+    return (f"{WAVE} *Commands*\n\n{u}"
+            "*Answer a request*\n*pending* - go through tasks one by one\n*yes* / *no* - decide the task shown\n"
+            "*skip* - next task. Or tell me what to change.\n"
+            "*12 1* / *12 2 your text* / *12 3* - answer task 12 by number\n\n"
+            "*Ask or tell me*\n*note: ...* - save a note\n*show my notes*\n*research ...* - web research, saved to Docs\n"
+            "*tell my customers ...* - I show a preview first\n*how many bookings today?*\n\n"
+            "*Control*\n*pause* - stop all sending\n*resume* - start again\n\n"
+            "*Setup*\n*profile* - show your business setup\n*undo* - revert the last setup change\n"
+            "Send a photo (price list), a voice note or a text like \"Braids cost 15k\" to update your setup. "
+            "I show you a draft first.")
+
+
+_KIND = {"complaint": "complaint", "refund": "refund", "question": "question", "booking": "booking to confirm"}
+
+
+def _since(cfg, now, at) -> str:
+    try:
+        s = int((now - at).total_seconds())
+        rel = "just now" if s < 120 else f"{s // 60} min ago" if s < 7200 else f"{s // 3600} h ago" if s < 172800 else f"{s // 86400} days ago"
+        return f"{rel} ({local(cfg, at).strftime('%a %d %b, %H:%M')})"
+    except Exception:
+        return "earlier"
+
+
+def _task(cfg, ap, now, reply=True) -> list[str]:
+    p, i = ap.payload or {}, ap.id
+    if ap.kind == "owner_task":
+        lines = [f"{MAIL} *#{i}* - email customers", f"*What:* {esc(ap.action_proposed, 120)}"]
+    elif ap.kind == "config_draft":
+        lines = [f"{PEN} *#{i}* - setup draft", f"*What:* {esc(ap.action_proposed.split(chr(10))[0], 100)}"]
+    else:
+        t = p.get("type") or "other"
+        kind = ("slot picked" if p.get("picked_slot") else "unknown item" if "unknown_item" in (p.get("flags") or [])
+                else _KIND.get(t, esc(t, 30)))
+        lines = [f"{BELL} *#{i}* - {kind}", f"*Who:* {esc(p.get('sender'), 80)}"]
+        if t == "booking":
+            name = p.get("service") or ""
+            svc = cfg.find_service(name) if name else None
+            what = (f"{esc(svc.name, 60)} - {cfg.currency} {svc.price:,.0f}" if svc
+                    else f'"{esc(name, 60)}" (not on your price list)' if name else "not given")
+            try:
+                when = fmt_when(cfg, datetime.fromisoformat(p["requested_start"])) if p.get("requested_start") else "not given"
+            except Exception:
+                when = "not given"
+            lines += [f"*What:* {what}", f"*When:* {when}"]
+        else:
+            lines.append(f"*What:* {esc(ap.action_proposed, 120)}")
+    lines.append(f"*Waiting since:* {_since(cfg, now, ap.created_at)}")
+    return lines + ([f"*Reply:* *{i} 1* / *{i} 2 your text* / *{i} 3*"] if reply else [])
+
+
+def task_card(cfg, ap, now, k: int, n: int) -> str:
+    return (f"*Task {k} of {n}*\n\n" + "\n".join(_task(cfg, ap, now, reply=False))
+            + "\n\nReply *yes*, *no*, or tell me what to change. *skip* for the next one.")
+
+
+def _pack(lines: list[str]) -> list[str]:
+    out, cur = [], ""
+    for line in lines:
+        if cur and len(cur) + len(line) + 1 > _CAP:
+            out.append(cur)
+            cur = line.lstrip()
+        else:
+            cur = cur + chr(10) + line if cur else line
+    return out + [cur] if cur else out
+
+
+def pending_list(cfg, approvals, now) -> list[str]:
+    """Pending tasks, oldest first, one block each. A block is never cut; blocks are packed under the cap."""
+    rows = sorted(approvals, key=lambda a: (a.created_at, a.id or 0))
+    if not rows:
+        return [f"{OK} *Nothing is waiting on you.*"]
+    out, cur = [], f"{CLIP} *Waiting on you ({len(rows)})*"
+    for ap in rows:
+        block = "\n".join(_task(cfg, ap, now))
+        if len(cur) + len(block) + 2 > _CAP:
+            out.append(cur)
+            cur = block
+        else:
+            cur += "\n\n" + block
+    return out + [cur]
 
 
 _DAYS = (("mon", "Mon"), ("tue", "Tue"), ("wed", "Wed"), ("thu", "Thu"), ("fri", "Fri"), ("sat", "Sat"), ("sun", "Sun"))
@@ -147,14 +237,7 @@ def profile(cfg) -> list[str]:
         al = f" (also: {esc(', '.join(s.aliases), 60)})" if s.aliases else ""
         svc.append(f"- {esc(s.name, 60)}: {cfg.currency} {s.price:,.0f}, {s.duration_min} min{al}")
     foot = ["", "To change anything, send a photo, voice note or text. Send *undo* to revert the last change."]
-    out, cur = [], ""
-    for line in head + svc + foot:
-        if cur and len(cur) + len(line) + 1 > _CAP:
-            out.append(cur)
-            cur = line.lstrip()
-        else:
-            cur = cur + chr(10) + line if cur else line
-    return out + [cur] if cur else out
+    return _pack(head + svc + foot)
 
 
 def approved(i, detail): return f"{OK} *#{i} approved*\n{esc(detail, 200)}"
@@ -182,3 +265,50 @@ def already(i, decision): return f"{INFO} *#{i} already {esc(decision, 20)}*"
 def needs_text(i): return f"{PEN} *#{i} needs text*\nSend: *{i} 2 your reply text*"
 def unsupported(i): return f"{INFO} *#{i} not supported yet*"
 def command_failed(): return f"{NO} *Command failed*\nNothing was changed."
+
+
+# ---- focus mode, notes, research, owner questions, email-customers plan ----------------------------
+def all_done(): return f"{OK} *All done.* Nothing else is waiting on you."
+def nothing_waiting(): return f"{OK} *Nothing is waiting on you.*"
+def which_task(): return f"{Q} *Which task?* Send *pending* to go through them."
+def only_one_task(): return f"{INFO} That is your only task. Reply *yes*, *no*, or tell me what to change."
+def docs_not_ready(): return f"{INFO} *Notes are not set up* (Google Docs not connected)."
+def docs_failed(reason): return f"{NO} *Not saved:* {esc(reason, 100)}\nNothing was written."
+def note_saved(): return f"{OK} *Saved to your Notes doc.*"
+def docs_created(name, env, doc_id):
+    return f"{INFO} I created the doc *{esc(name, 40)}*. To keep using it add {env}={esc(doc_id, 80)} to your .env."
+def research_unavailable(): return f"{INFO} *Research is not available right now.*"
+def research_paused(): return f"{PAUSE} *Not done:* I am paused. Send *resume* first."
+def research_summary(answer): return f"{INFO} *Research*\n\n{esc(answer, 400)}\n\nSaved to your Research doc."
+def intent_unclear(text): return commands(text)
+def plan_edit(): return f"{PEN} Send me the new instruction and I will make a new preview. This one is still waiting."
+
+
+def notes_list(entries) -> list[str]:
+    if not entries:
+        return [f"{INFO} *No notes yet.*"]
+    return _pack([f"{CLIP} *Latest notes*", ""] + [f"- {esc(e, 250)}" for e in entries])
+
+
+def query_answer(title: str, lines) -> str:
+    return f"{CLIP} *{esc(title, 60)}*\n\n" + "\n".join(esc(x, 100) for x in list(lines)[:15])[: _CAP - 100]
+
+
+def plan_problem(why: str) -> str:
+    return f"{Q} *I did not make that email*\n{esc(why, 200)}\nNothing was sent."
+
+
+def plan_preview(n: int, subject: str, body: str) -> str:
+    return (f"{MAIL} *Email {n} customer{'s' if n != 1 else ''}*\n\n*Subject:* {esc(subject, 100)}\n\n"
+            f"*Message:*\n{safe_text(body)}\n\nReply *yes* to send, *no* to cancel.")
+
+
+def plan_result(sent: int, failed: int, waiting: int, why: str = "") -> str:
+    if not sent:
+        return f"{NO} *Nothing sent*\n{esc(why, 200)}\nStill pending. Say *yes* to try again or *no* to cancel."
+    out = f"{OK} *Sent {sent} email{'s' if sent != 1 else ''}*"
+    if failed:
+        out += f"\n{failed} could not be sent and were skipped."
+    if waiting:
+        out += f"\n{waiting} waiting - say *continue*. ({esc(why, 80)})"
+    return out

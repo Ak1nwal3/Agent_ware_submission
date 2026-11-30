@@ -10,6 +10,7 @@ from fakes import (NOW, OWNER, ROOT, booking_item, booking_script, make_app_clie
                    make_twilio_toolbox, owner_form, pending_booking_approval, post_signed)
 
 from backoffice.contracts.config import ConfigExtraction, ConfigVersion, ServiceDraft
+from backoffice.contracts.llm_steps import OwnerIntent
 from backoffice.contracts.tools import MediaItem, OwnerInbound
 from backoffice.core.owner_commands import handle_owner_message as owner_cmd
 from backoffice.core.pipeline import process_input
@@ -20,6 +21,7 @@ from backoffice.store.sqlite import SqliteStore
 
 JPG = b"\xff\xd8\xff\xe0" + b"jpeg-bytes" * 8
 _ids = itertools.count(1)
+SETUP = OwnerIntent(kind="setup_change", confidence=0.9)  # the router's verdict for a price/hours text
 
 
 def ext(*services, hours=()):
@@ -120,7 +122,8 @@ def test_undo_restores_setup_fields_only_and_refreshes_tools_config():
 
 # ---------------- B2: open draft answers ----------------
 def test_pending_question_gets_open_draft_block_and_bare_answer_merges():
-    tb = make_toolbox({ConfigExtraction: [ext(svc("Retouch", None, 30)), ext(svc("Retouch", 5000, None))]})
+    tb = make_toolbox({ConfigExtraction: [ext(svc("Retouch", None, 30)), ext(svc("Retouch", 5000, None))],
+                      OwnerIntent: [SETUP, OwnerIntent.unclear()]})  # bare answer "5,000" needs no router verdict
     r1 = say(tb, "Add retouch, 30 minutes")
     assert "What is the price for 'Retouch'?" in r1
     say(tb, "5,000")
@@ -132,7 +135,7 @@ def test_pending_question_gets_open_draft_block_and_bare_answer_merges():
 
 
 def test_price_zero_asks_a_question_and_changes_nothing():
-    tb = make_toolbox({ConfigExtraction: ext(svc("Braids", 0, 120))})
+    tb = make_toolbox({ConfigExtraction: ext(svc("Braids", 0, 120)), OwnerIntent: SETUP})
     reply = say(tb, "Braids are free now")
     assert "What is the price for 'Braids'?" in reply and "to approve" not in reply
     assert tb.store.get_config() is None and tb.store.list_config_versions() == []
@@ -140,7 +143,7 @@ def test_price_zero_asks_a_question_and_changes_nothing():
 
 # ---------------- router via owner_commands ----------------
 def test_draft_apply_then_booking_uses_new_price_then_undo_reverts():
-    script = {**booking_script(service="Braids"), ConfigExtraction: ext(svc("Braids", 16000, 120))}
+    script = {**booking_script(service="Braids"), ConfigExtraction: ext(svc("Braids", 16000, 120)), OwnerIntent: SETUP}
     tb = make_toolbox(script)
     summary = say(tb, "Braids 16000 2 hours")
     assert "Draft 1" in summary and "16,000" in summary and tb.store.get_config() is None
@@ -157,7 +160,8 @@ def test_draft_apply_then_booking_uses_new_price_then_undo_reverts():
 
 
 def test_correction_creates_new_draft_and_superseded_id_redirects():
-    tb = make_toolbox({ConfigExtraction: [ext(svc("Braids", 16000, 120)), ext(svc("Braids", 17000, 120))]})
+    tb = make_toolbox({ConfigExtraction: [ext(svc("Braids", 16000, 120)), ext(svc("Braids", 17000, 120))],
+                      OwnerIntent: SETUP})
     say(tb, "Braids 16000 2 hours")
     assert "Draft 2" in say(tb, "1 2 actually 17000")
     assert tb.store.get_approval(1).decision == "edited" and pending_draft(tb.store).id == 2
@@ -168,8 +172,9 @@ def test_correction_creates_new_draft_and_superseded_id_redirects():
 
 
 def test_reject_leaves_config_unchanged():
-    tb = make_toolbox({ConfigExtraction: ext(svc())})
+    tb = make_toolbox({ConfigExtraction: ext(svc()), OwnerIntent: SETUP})
     say(tb, "Braids 16000 2 hours")
+    assert pending_draft(tb.store) is not None
     say(tb, "1 3")
     assert tb.store.get_config() is None and tb.config.find_service("Braids").price == 15000
 
@@ -184,7 +189,7 @@ def test_photo_and_voice_media_reach_onboarding():
 
 def test_greeting_gets_help_not_onboarding():
     tb = make_toolbox({ConfigExtraction: ext(svc())})
-    assert "Back-office assistant" in say(tb, "hi")
+    assert "Hi, I am" in say(tb, "hi")
     assert tb.fake_llm.seen == [] and tb.store.list_approvals() == []
 
 
@@ -206,7 +211,7 @@ pytest.importorskip("multipart")
 
 @pytest.fixture
 def wh(monkeypatch):
-    tb, send, spy = make_twilio_toolbox({ConfigExtraction: ext(svc())})
+    tb, send, spy = make_twilio_toolbox({ConfigExtraction: ext(svc()), OwnerIntent: SETUP})
     return tb, send, make_app_client(tb, monkeypatch)
 
 
@@ -253,7 +258,7 @@ def test_parse_inbound_message_id_sanitised(sid, expected):
 
 # ---------------- R2-B1: protected fields come from the live config, not a stale stored copy ----------------
 def test_stale_stored_protected_fields_never_win_on_approve_or_undo():
-    tb = make_toolbox({ConfigExtraction: ext(svc("Braids", 16000, 120))})
+    tb = make_toolbox({ConfigExtraction: ext(svc("Braids", 16000, 120)), OwnerIntent: SETUP})
     live = tb.config
     stale = live.model_copy(update={
         "ai_disclosure": "STALE: an AI wrote this old disclosure line.", "email_rate_limit_per_hour": 1,
