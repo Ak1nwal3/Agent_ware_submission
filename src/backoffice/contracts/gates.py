@@ -24,11 +24,20 @@ FORCE_OWNER_FLAGS: set[str] = {"discount_request", "unknown_item", "impersonatio
                                "payment_detail_change", "amount_mismatch"}
 
 
-_CUR = r"(?:NGN|USD|EUR|GBP|₦|\$|€|£|\bN(?=\s?\d))"  # "N" is case-sensitive so "in 5pm" is not a price
+_CUR = r"(?:(?i:NGN|USD|EUR|GBP)|₦|\$|€|£|\bN(?=\s?\d))"  # "N" is case-sensitive so "in 5pm" is not a price
 # shortcut: fixed currency list; a config currency outside it is not scanned, add it here.
-_AMOUNT = re.compile(rf"{_CUR}\s?(\d[\d,]*(?:\.\d+)?)|(\d[\d,]*(?:\.\d+)?)\s?(?i:NGN|USD|EUR|GBP|naira)\b")
-_DISCOUNT = re.compile(r"\d+\s?%|percent|discount|\bpromo\b|\bcoupon\b|\bhalf price\b|\bfree of charge\b|\b\d+\s?off\b",
+# Groups: 1 prefixed amount, 2 suffixed amount, 3 "5k", 4 bare comma-grouped number ("5,000").
+_AMOUNT = re.compile(rf"{_CUR}\s?(\d[\d,]*(?:\.\d+)?)|(\d[\d,]*(?:\.\d+)?)\s?(?i:NGN|USD|EUR|GBP|naira)\b"
+                     r"|\b(\d+(?:\.\d+)?)\s?(?i:k)\b|(?<![\d,.])(\d{1,3}(?:,\d{3})+)(?![\d,])")
+_AMOUNT_WORDS = re.compile(r"\b(?:hundred|thousand|million)\s+(?:naira|dollars?|euros?|pounds?|NGN|USD)\b", re.I)
+_DISCOUNT = re.compile(r"\d+\s?%|percent|discount|\bpromo\b|\bcoupon\b|\bhalf price\b|\bfree of charge\b|\b\d+\s?off\b"
+                       r"|\bfor free\b|\bcomplimentary\b|\bon the house\b|\bwaive[ds]?\b|\bcheaper\b|\breduced? (?:to|price|rate)\b"
+                       r"|\breduction\b|\bslash(?:ed|ing)?\b|\blower (?:price|rate)\b|\bspecial (?:price|rate|deal)\b"
+                       r"|\bmoney off\b|\boff (?:the|your) (?:price|total|bill|cost)\b|\bno charge\b",
                        re.I)
+_REFUND = re.compile(r"\b(?:we(?:'ll| will| shall)|i(?:'ll| will)) (?:refund|reimburse)\b|\brefund(?:ing)? you\b"
+                     r"|\bmoney back\b|\b(?:full|complete) refund\b|\bwill be (?:refunded|reimbursed)\b"
+                     r"|\byou(?:'ll| will) be refunded\b", re.I)
 
 
 def gate(decision: Decision, classification: Classification, cfg: BusinessConfig,
@@ -78,14 +87,20 @@ def compute_self_check(
     # With no line items nothing is allowed: a priced reply must carry its line items.
     allowed_amounts = ({p for n, p in line_items if cfg.find_service(n)} | {sum(p for _, p in line_items)}) if line_items else set()
     for m in _AMOUNT.finditer(body):
-        raw = m.group(1) or m.group(2)
+        raw = m.group(1) or m.group(2) or m.group(3) or m.group(4)
         try:
-            val = float(raw.replace(",", ""))
+            val = float(raw.replace(",", "")) * (1000 if m.group(3) else 1)
         except ValueError:
             val = None
         if val not in allowed_amounts:
             price_ok = False
             issues.append(f"amount in body not on price list: {raw}")
+    if _AMOUNT_WORDS.search(body):
+        price_ok = False
+        issues.append("amount written in words")
+    if _REFUND.search(body):
+        price_ok = False
+        issues.append("refund promise needs the owner")
     if not discount_approved and _DISCOUNT.search(body):
         price_ok = False
         issues.append("discount wording without an approved approval")

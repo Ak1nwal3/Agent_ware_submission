@@ -1,0 +1,5 @@
+# Agentware 2026 submission metadata. The brief schema was not checked against https://agentwarehack.com/brief/.
+name = "Back-Office Agent"
+track = "Inbox & Calendar"
+# Proposed wording, pending owner sign-off.
+pitch = "Set the rules once; the agent runs your inbox, calendar and sheets and asks you on Telegram before anything risky."

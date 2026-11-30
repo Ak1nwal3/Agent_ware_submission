@@ -51,6 +51,8 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
     flags.extend(f for f in hflags if f not in flags)
     audit(tools, item, "input_received", "", f"{len(clean)} chars after cleaning; history: {len(history)} msgs",
           "untrusted text inspected", flags)
+    if "hidden_text" in flags:
+        audit(tools, item, "hidden_text_detected", "", "hidden content ignored", "hidden text in email; treated as data", flags)
     if hfail:
         audit(tools, item, "history_unavailable", "gmail.get_thread", hfail, "continuing without history", flags)
 
@@ -64,6 +66,8 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
 
     cls, ext = classify_and_extract(item, clean, tools, subj, history, atext, images)
     audit(tools, item, f"classified:{cls.type}", "", f"confidence {cls.confidence:.2f}", cls.reason or "classifier", flags)
+    if "hidden_text" in flags and cls.type != "spam":  # alert after classification; spam is not worth an owner ping
+        ctx.alert(f"Input {item.id} from {ctx.who} contained hidden text. I ignored it.", "Suspicious email")
 
     if cls.type in ("invoice", "receipt") and R.PAY_RX.search(clean + "\n" + atext) and "payment_detail_change" not in flags:
         flags.append("payment_detail_change")  # backstop: never trust the LLM alone for this (rule 4)
