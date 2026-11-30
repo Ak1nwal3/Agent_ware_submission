@@ -18,6 +18,8 @@ def load_config(path: str | None = None) -> BusinessConfig:
         data = yaml.safe_load(f)
     if os.environ.get("OWNER_WHATSAPP"):
         data.setdefault("trust", {})["owner_whatsapp"] = os.environ["OWNER_WHATSAPP"]
+    if os.environ.get("OWNER_TELEGRAM_ID", "").strip().lstrip("-").isdigit():  # placeholders ignored
+        data.setdefault("trust", {})["owner_telegram_id"] = int(os.environ["OWNER_TELEGRAM_ID"])
     try:
         return BusinessConfig.model_validate(data)
     except ValidationError as e:

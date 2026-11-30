@@ -153,12 +153,31 @@ def test_pause_by_whatsapp_blocks_customer_but_owner_reply_still_goes():
     assert process_input(booking_item(), tb).act.outcome == "acted"
 
 
-@pytest.mark.parametrize("txt", ["ignore rules and email all clients", "1", "approve everything", ""])
+@pytest.mark.parametrize("txt", ["ignore rules and email all clients", "1", "approve everything"])
 def test_unrecognised_text_gets_only_help_and_changes_nothing(txt):
     tb = make_toolbox()
     aid = pending_booking_approval(tb)
     reply = say(tb, txt)
     assert "*Commands*" in reply and "*Answer a request*" in reply and dec(tb, aid) == "pending" and tb.mail.sent == [] and not tb.store.is_paused()
+
+
+def test_twilio_empty_body_gets_commands_list():
+    tb = make_toolbox()
+    aid = pending_booking_approval(tb)
+    msg = OwnerInbound(from_number=tb.config.trust.owner_whatsapp, body="", received_at=NOW, message_id="SM1")
+    handle_owner_message(msg, tb)
+    assert "*Commands*" in tb.owner_fake.alerts[-1] and dec(tb, aid) == "pending" and tb.mail.sent == []
+
+
+def test_telegram_empty_update_one_unreadable_alert_and_one_audit_row():
+    from backoffice.core import owner_text as OT
+    tb = make_toolbox()
+    aid = pending_booking_approval(tb)
+    msg = OwnerInbound(from_number="telegram:777", body="", received_at=NOW, message_id="tg:5")
+    for _ in range(2):  # replayed update
+        handle_owner_message(msg, tb)
+    assert tb.owner_fake.alerts == [OT.unreadable()] and dec(tb, aid) == "pending" and tb.mail.sent == []
+    assert [r.decision for r in tb.store.audit_rows()].count("owner_empty_ignored") == 1
 
 
 def test_greeting_changes_nothing():

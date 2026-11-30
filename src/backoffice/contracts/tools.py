@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Literal, Protocol, TypeVar
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 
 if TYPE_CHECKING:
     from .llm_steps import ResearchResult
@@ -90,28 +90,49 @@ class MediaItem(BaseModel):
 
 
 class OwnerInbound(BaseModel):
-    message_id: str = ""  # Twilio MessageSid: audit key + dedupe of webhook retries (set by parse_inbound)
-    from_number: str  # "whatsapp:+234..."
-    body: str = ""
+    message_id: str = ""  # audit key + dedupe of webhook retries. Twilio MessageSid, or "tg:<update_id>" (set by parse_inbound)
+    from_number: str  # sender identity: "whatsapp:+234..." (Twilio) or "telegram:<user_id>" (Telegram)
+    body: str = ""  # a button tap arrives as the equivalent typed command (see Button)
     media: list[MediaItem] = []
     received_at: datetime
-    replied_to_sid: str = ""  # Twilio OriginalRepliedMessageSid (swipe-reply), "" if none
+    replied_to_sid: str = ""  # reply target: Twilio OriginalRepliedMessageSid / Telegram reply_to_message.message_id, "" if none
+
+
+class Button(BaseModel):
+    """Inline button. `data` is built by code only, never from email/photo/transcript text (rule 3).
+    callback_data grammar (the channel turns a tap into the typed command in parentheses):
+      "a:<approval_id>:<1|2|3>"   approve / edit / reject      ("<approval_id> <1|2|3>")
+      "s:<approval_id>"           skip                          ("skip")
+      "o:<approval_id>:<slot_index>"  pick an offered slot      ("<approval_id> <slot_index>")
+      "p:yes" | "p:no"            plan / config-draft confirm   ("yes" / "no")
+      "m:<command>"               menu command, e.g. m:pending  ("pending")
+    Only the owner's taps are honoured (rules 9, 15). Twilio ignores buttons; text keeps numbered options."""
+    label: str = Field(min_length=1, max_length=64)
+    data: str = Field(min_length=1)
+
+    @field_validator("data")
+    @classmethod
+    def _data_max_64_bytes(cls, v: str) -> str:
+        if len(v.encode("utf-8")) > 64:  # Telegram callback_data limit
+            raise ValueError("button data must be at most 64 bytes")
+        return v
 
 
 class SendResult(BaseModel):
-    status: Literal["sent", "queued"]  # queued = outside Twilio 24h window, held in Store
+    status: Literal["sent", "queued"]  # queued = Twilio outside 24h window, or any channel after a send failure (held in Store)
     message_id: str = ""
 
 
 class OwnerChannel(Protocol):
-    """WhatsApp (Twilio sandbox). Implementation checks the 24h window via Store.last_owner_message_at.
-    A Twilio send error (incl. 63016 window error) -> queue_owner_message + status "queued", never a raise.
+    """Owner messaging channel: Twilio WhatsApp sandbox or Telegram bot (env OWNER_CHANNEL).
+    Twilio: checks the 24h window via Store.last_owner_message_at; a send error (incl. 63016) ->
+    queue_owner_message + status "queued", never a raise. Telegram: no window; queue only after one retry fails.
     Webhook order in app.py (rules 9, 15): verify_signature else HTTP 403 (before parse_inbound) ->
     parse_inbound -> is_owner else audit flag non_owner_command, no reply, no set_last_owner_message_at."""
-    def send_to_owner(self, text: str) -> SendResult: ...
-    def verify_signature(self, url: str, form: dict[str, str], signature: str) -> bool: ...  # X-Twilio-Signature
-    def is_owner(self, from_number: str) -> bool: ...  # from_number == cfg.trust.owner_whatsapp
-    def parse_inbound(self, form: dict[str, str]) -> OwnerInbound: ...  # media only from https://api.twilio.com/ (basic auth)
+    def send_to_owner(self, text: str, buttons: list[list[Button]] | None = None) -> SendResult: ...  # buttons: rows of Button; default None = plain text
+    def verify_signature(self, url: str, form: dict[str, str], signature: str) -> bool: ...  # Twilio X-Twilio-Signature / Telegram secret-token header
+    def is_owner(self, from_number: str) -> bool: ...  # from_number == cfg.trust.owner_whatsapp or "telegram:<owner_telegram_id>"
+    def parse_inbound(self, form: dict[str, str]) -> OwnerInbound: ...  # Twilio: media only from api.twilio.com (basic auth); Telegram: app.py passes {"update": <raw JSON string>}; verify_signature(url, form, signature) gets the secret-token header as `signature`
     def deliver_queue(self) -> int: ...  # called when the owner next messages; returns count delivered
 
 

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import logging
 import os
 
 from ..channels.console_owner import ConsoleOwnerChannel
+from ..channels.telegram import TelegramOwnerChannel
 from ..channels.twilio_whatsapp import TwilioOwnerChannel
 from .calendar import GoogleCalendarClient
 from .docs import GoogleDocsClient
@@ -30,6 +32,12 @@ def build_sheets(cfg, store, clock):
 
 
 def build_owner_channel(cfg, store, clock):
+    if os.environ.get("OWNER_CHANNEL", "twilio").strip().lower() == "telegram":
+        if not os.environ.get("TELEGRAM_BOT_TOKEN"):
+            raise RuntimeError("OWNER_CHANNEL=telegram needs TELEGRAM_BOT_TOKEN")
+        if not os.environ.get("TELEGRAM_WEBHOOK_SECRET", "").strip():
+            logging.getLogger("backoffice.telegram").warning("TELEGRAM_WEBHOOK_SECRET is empty: every webhook will get 403")
+        return TelegramOwnerChannel.from_env(cfg, store, clock)
     if os.environ.get("TWILIO_ACCOUNT_SID") and os.environ.get("TWILIO_AUTH_TOKEN"):
         return TwilioOwnerChannel.from_env(cfg, store, clock)
     return ConsoleOwnerChannel(cfg)
