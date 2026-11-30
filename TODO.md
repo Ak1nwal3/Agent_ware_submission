@@ -116,21 +116,27 @@ Open NITs from `docs/reviews/m6-landing.md`. None blocks the demo.
 
 ## 10. Telegram replaces WhatsApp (owner channel)
 
-Telegram becomes the owner channel. WhatsApp is removed. Nothing in this section is done.
+Telegram becomes the owner channel. WhatsApp is removed. Status: partial.
+The Telegram code exists and runs when `OWNER_CHANNEL=telegram`. Twilio stays behind `OWNER_CHANNEL=twilio` (the default). So the Twilio removal is still open.
+Plan: `docs/plans/telegram-channel.md` (owner approved).
+Tests: 736 passed with `OWNER_CHANNEL=twilio` and 736 passed with `OWNER_CHANNEL=telegram`.
 
 Design for all of this is in agentware_frontend.pen (frames Telegram / *, App / *, Settings / *, Mobile / *, Journey / After sign-in).
 
 ### 10.1 Backend
 
-Needs an architect plan and owner approval before any code change.
+The architect plan exists and the owner approved it.
 
-- [ ] Change the `OwnerChannel` contract. Owner: architect. Source: `src/backoffice/contracts/tools.py` (`OwnerChannel`). Today it describes Twilio WhatsApp and the 24-hour window.
-- [ ] Add the Telegram channel. Owner: integrations-builder. Source: `src/backoffice/channels/telegram.py` (to be created).
-- [ ] Add a config field for the owner Telegram chat id. Replace `owner_whatsapp`. Owner: architect. Source: `src/backoffice/contracts/config.py` (`Trust.owner_whatsapp`). Also update `src/backoffice/store/config_loader.py` (`OWNER_WHATSAPP`) and the callers in `src/backoffice/core/owner_text.py` and `src/backoffice/core/proactive.py`.
+- [x] Change the `OwnerChannel` contract. Owner: architect. Source: `src/backoffice/contracts/tools.py` (`OwnerChannel`). Done: `send_to_owner` takes `buttons`, `verify_signature` takes the secret-token header, and `OwnerInbound.from_number` accepts `telegram:<id>`. The Twilio methods are still in the contract.
+- [x] Add the Telegram channel. Owner: integrations-builder. Source: `src/backoffice/channels/telegram.py` (`TelegramOwnerChannel`). Done: send, HTML split, retry then queue, `verify_signature`, `is_owner`, `parse_inbound`, `deliver_queue`.
+- [x] Add the owner Telegram chat id to the config. Owner: architect. Source: `src/backoffice/contracts/config.py` (`Trust.owner_telegram_id`). Done: the field exists and one owner identity is required. `Trust.owner_whatsapp` stays until Twilio is removed.
+- [ ] Remove `owner_whatsapp` from the config. Owner: architect. Source: `src/backoffice/contracts/config.py` (`Trust.owner_whatsapp`). Also update `src/backoffice/store/config_loader.py` (`OWNER_WHATSAPP`) and the callers in `src/backoffice/core/owner_text.py` and `src/backoffice/core/proactive.py`. Open until Twilio is removed. `owner_text.py` already maps the Telegram owner key.
 - [ ] Replace the `owner_whatsapp` check in the console channel. Owner: integrations-builder. Source: `src/backoffice/channels/console_owner.py` (`is_owner`).
 - [ ] Remove the 24-hour window queue logic. Owner: core-builder. Source: `src/backoffice/channels/twilio_whatsapp.py` (the `last_owner_message_at` check, around the window logic), `src/backoffice/contracts/db.py` and `src/backoffice/store/sqlite.py` (`last_owner_message_at`, `set_last_owner_message_at`).
 - [ ] Remove the `set_last_owner_message_at` call from the webhook. Owner: runtime-builder. Source: `src/backoffice/app.py` (`twilio_webhook`, line that calls `set_last_owner_message_at`).
-- [ ] Replace the Twilio signature check with the header `X-Telegram-Bot-Api-Secret-Token`. Owner: runtime-builder. Source: `src/backoffice/app.py` (`twilio_webhook`, the `X-Twilio-Signature` check). This replaces rule 15 in `AGENTS.md`. Rule 15 needs owner approval to change.
+- [x] Check the `X-Telegram-Bot-Api-Secret-Token` header on the Telegram webhook. Owner: runtime-builder. Source: `src/backoffice/app.py` (`telegram_webhook`). Done: a wrong or missing header gets 403 before the body is parsed. The Twilio check stays on the Twilio route.
+- [ ] Change rule 15 in `AGENTS.md` for the Telegram header. Owner: lead (asks the owner). Source: `AGENTS.md` (rule 15). Rule 15 needs owner approval to change.
+- [x] Add inline buttons to owner messages. Owner: core-builder. Source: `src/backoffice/core/owner_buttons.py`, `src/backoffice/channels/telegram.py` (`map_callback`, `_send_chunks`). Done: Telegram shows inline keyboards, and a tap runs the typed command. Twilio ignores buttons and keeps numbered text.
 - [ ] Update the contract docstrings that name WhatsApp or Twilio. Owner: architect. Source: `src/backoffice/contracts/tools.py`.
 
 ### 10.2 Connect flow
