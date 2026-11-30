@@ -1,7 +1,9 @@
 """Google OAuth. Paths come from env vars; token contents are never printed or logged."""
 from __future__ import annotations
 
+import logging
 import os
+import threading
 from dotenv import load_dotenv
 
 
@@ -23,7 +25,7 @@ def _saved_scopes(token_file: str) -> set[str]:
         return set()
 
 
-def get_credentials(scopes: list[str] | None = None):
+def get_credentials(scopes: list[str] | None = None, timeout_seconds: int | None = None):
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
     from google_auth_oauthlib.flow import InstalledAppFlow
@@ -41,11 +43,91 @@ def get_credentials(scopes: list[str] | None = None):
         creds.refresh(Request())
     else:
         flow = InstalledAppFlow.from_client_secrets_file(os.getenv("GOOGLE_CREDENTIALS_FILE"), scopes)
-        creds = flow.run_local_server(port=0)
+        kwargs = {} if timeout_seconds is None else {"timeout_seconds": timeout_seconds}
+        creds = flow.run_local_server(port=0, **kwargs)
     os.makedirs(os.path.dirname(token_file) or ".", exist_ok=True)
     with open(token_file, "w", encoding="utf-8") as f:
         f.write(creds.to_json())
     return creds
+
+
+# --- local "Connect Google" helpers (fixed messages only; no paths, tokens or exception text) ---
+_log = logging.getLogger(__name__)
+_lock = threading.Lock()
+_state: dict = {"state": "idle", "message": ""}
+_CONNECT_TIMEOUT_SECONDS = 300
+_MSG_NO_CREDS = "Google credentials file not found. Save it as secrets/credentials.json and set GOOGLE_CREDENTIALS_FILE."
+_MSG_NO_TOKEN_VAR = "GOOGLE_TOKEN_FILE is not set. Set it in the .env file and restart the agent."
+_MSG_PARTIAL = "Not all access was allowed. Allow all four on the Google screen and try again."
+_MSG_FAILED = "Google consent did not finish. Try again."
+
+
+def is_connected() -> bool:
+    try:
+        token_file = os.getenv("GOOGLE_TOKEN_FILE")
+        if not token_file:
+            return False
+        return set(SCOPES) <= _saved_scopes(token_file)
+    except Exception:
+        return False
+
+
+def _snapshot_locked() -> dict:
+    if _state["state"] == "running":
+        return {"state": "running", "message": _state["message"]}
+    if is_connected():
+        return {"state": "connected", "message": "Google is connected."}
+    if _state["state"] == "error":
+        return {"state": "error", "message": _state["message"]}
+    return {"state": "idle", "message": ""}
+
+
+def connect_status() -> dict:
+    with _lock:
+        return _snapshot_locked()
+
+
+def _set_locked(state: str, message: str = "") -> None:
+    _state["state"] = state
+    _state["message"] = message
+
+
+def _run_connect() -> None:
+    try:
+        get_credentials(timeout_seconds=_CONNECT_TIMEOUT_SECONDS)
+        ok = is_connected()
+        with _lock:
+            if ok:
+                _set_locked("connected", "Google is connected.")
+            else:
+                _set_locked("error", _MSG_PARTIAL)
+    except BaseException as exc:  # never let the thread die silently or leak text
+        _log.warning("google connect failed: %s", type(exc).__name__)
+        with _lock:
+            _set_locked("error", _MSG_FAILED)
+
+
+def connect_in_background() -> dict:
+    with _lock:
+        if _state["state"] == "running":
+            return _snapshot_locked()
+        if is_connected():
+            _set_locked("connected", "Google is connected.")
+            return _snapshot_locked()
+        creds_file = os.getenv("GOOGLE_CREDENTIALS_FILE")
+        if not creds_file or not os.path.isfile(creds_file):
+            _set_locked("error", _MSG_NO_CREDS)
+            return _snapshot_locked()
+        if not os.getenv("GOOGLE_TOKEN_FILE"):
+            _set_locked("error", _MSG_NO_TOKEN_VAR)
+            return _snapshot_locked()
+        _set_locked("running", "Waiting for you to allow access on the Google screen.")
+        try:
+            threading.Thread(target=_run_connect, name="google-connect", daemon=True).start()
+        except Exception as exc:
+            _log.warning("google connect thread failed: %s", type(exc).__name__)
+            _set_locked("error", _MSG_FAILED)
+        return _snapshot_locked()
 
 
 if __name__ == "__main__":

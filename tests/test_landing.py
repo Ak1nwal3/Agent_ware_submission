@@ -165,18 +165,39 @@ def test_fragment_links_match_ids(page_file):
             assert h[1:] in ids, h
 
 
-# Criterion 15: Google buttons are placeholders.
+# Criterion 15 (m6-local-auth): sign-in has the token form, sign-up has the Connect Google form.
+def test_signin_token_form():
+    p = Page(read("signin.html"))
+    forms = p.of("form")
+    assert len(forms) == 1 and forms[0]["action"] == "/auth/login" and forms[0]["method"].lower() == "post"
+    pw = [i for i in p.of("input") if i.get("type") == "password"]
+    assert len(pw) == 1 and pw[0]["name"] == "token"
+    assert any(l.get("for") == pw[0]["id"] for l in p.of("label"))
+
+
+def test_signup_connect_form():
+    p = Page(read("signup.html"))
+    forms = p.of("form")
+    assert len(forms) == 1 and forms[0]["action"] == "/auth/google/connect" and forms[0]["method"].lower() == "post"
+
+
 @pytest.mark.parametrize("name", ["signin.html", "signup.html"])
-def test_google_button_placeholder(name):
-    todo = [a for a in Page(read(name)).of("a") if a.get("data-todo") == "connect-auth"]
-    assert len(todo) == 1 and todo[0]["href"] == "#"
+def test_no_google_placeholder_left(name):
+    p = Page(read(name))
+    assert not any(a.get("data-todo") == "connect-auth" for a in p.of("a"))
+    assert not any(a.get("href") == "#" for a in p.of("a"))
 
 
-# Criterion 16: no form action, no cookie.
+# Criterion 16 (m6-local-auth): only the two auth pages may have a form action; GET sets no cookie.
+ALLOWED_ACTIONS = {"signin.html": {"/auth/login"}, "signup.html": {"/auth/google/connect"}, "index.html": set()}
+
+
 def test_no_form_action_and_no_cookie(client):
     for path, name in PAGES.items():
-        assert not any(f.get("action") for f in Page(read(name)).of("form"))
+        actions = {f.get("action") for f in Page(read(name)).of("form") if f.get("action")}
+        assert actions <= ALLOWED_ACTIONS[name]
         assert "set-cookie" not in client[1].get(path).headers
+    assert not Page(read("index.html")).of("form")
     assert "set-cookie" not in client[1].get("/assets/styles.css").headers
 
 
