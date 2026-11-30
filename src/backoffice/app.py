@@ -148,6 +148,23 @@ def signup_page():
     return _page("signup.html")
 
 
+# Onboarding sample pages. GET only, no token, no store, no toolbox.
+# The file name comes from this tuple, never from the request.
+ONBOARDING_SLUGS = ("welcome", "profile", "services", "hours", "rules", "telegram", "review")
+
+
+@app.get("/onboarding", include_in_schema=False)
+def onboarding_index():
+    return _page("onboarding/welcome.html")
+
+
+@app.get("/onboarding/{slug}", include_in_schema=False)
+def onboarding_page(slug: str):
+    if slug not in ONBOARDING_SLUGS:
+        raise HTTPException(404, "not found")
+    return _page(f"onboarding/{ONBOARDING_SLUGS[ONBOARDING_SLUGS.index(slug)]}.html")
+
+
 def _handle_owner(form: dict, tools) -> None:
     from .core.owner_commands import handle_owner_message
     tools.owner.deliver_queue()
