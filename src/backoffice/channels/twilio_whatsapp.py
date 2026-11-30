@@ -65,9 +65,12 @@ class TwilioOwnerChannel:
         return hmac.compare_digest(compute_signature(self._token, url, form), signature)
 
     def is_owner(self, from_number: str) -> bool:
-        return (from_number or "").strip() == self._cfg.trust.owner_whatsapp
+        owner = self._cfg.trust.owner_whatsapp
+        return owner is not None and (from_number or "").strip() == owner
 
     def _try_send(self, body: str) -> str | None:
+        if not self._cfg.trust.owner_whatsapp:
+            return None  # no WhatsApp owner configured: nothing to send to, so queue
         for _ in range(2):  # retry once
             try:
                 return self._send(self._cfg.trust.owner_whatsapp, body) or ""
@@ -79,7 +82,7 @@ class TwilioOwnerChannel:
         last = self._store.last_owner_message_at()
         return last is not None and self._clock.now() - last <= WINDOW
 
-    def send_to_owner(self, text: str) -> SendResult:
+    def send_to_owner(self, text: str, buttons=None) -> SendResult:  # buttons ignored: text keeps numbered options
         body = redact_secrets(text)[:1500]
         if self._in_window():
             mid = self._try_send(body)

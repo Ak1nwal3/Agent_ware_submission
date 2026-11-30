@@ -15,6 +15,7 @@ from backoffice.contracts.db import Approval
 from backoffice.contracts.pipeline import InboundItem, Toolbox
 from backoffice.contracts.tools import MediaItem, OwnerInbound
 from backoffice.core.audit import audit
+from backoffice.core.owner_buttons import send as send_with_buttons, yes_cancel
 from backoffice.core.safety import inspect_untrusted, redact_secrets
 
 from . import prompts
@@ -49,7 +50,8 @@ class OnboardingResult(BaseModel):
 
 # ---- small helpers ---------------------------------------------------------------------------
 def _item(inbound: OwnerInbound) -> InboundItem:
-    return InboundItem(id=inbound.message_id, source="whatsapp", sender=inbound.from_number,
+    src = "telegram" if (inbound.from_number or "").startswith("telegram:") else "whatsapp"
+    return InboundItem(id=inbound.message_id, source=src, sender=inbound.from_number,
                        body_text=inbound.body or "", received_at=inbound.received_at)
 
 
@@ -60,11 +62,11 @@ def _owner_ok(tools: Toolbox, inbound: OwnerInbound) -> bool:
         return False
 
 
-def _send(tools: Toolbox, text: str) -> str:
+def _send(tools: Toolbox, text: str, buttons=None) -> str:
     if not text:
         return ""
     try:
-        tools.owner.send_to_owner(text)
+        send_with_buttons(tools.owner, text, buttons)
     except Exception:  # the channel queues on its own; never let a send break onboarding
         pass
     return text
@@ -148,7 +150,8 @@ def _ask_or_present(tools: Toolbox, item: InboundItem, draft: ConfigDraft, cfg: 
         text = render_summary(draft, cfg, number)
         audit(tools, item, "config_approval_sent", "", f"draft {number}: {len(draft.changes)} change(s)",
               "summary sent, apply waits for the owner", all_flags)
-    return OnboardingResult(handled=True, reply=_send(tools, text), draft_id=draft.id)
+    btns = None if pending or not draft.id else yes_cancel(draft.id)  # buttons only on the approvable summary
+    return OnboardingResult(handled=True, reply=_send(tools, text, btns), draft_id=draft.id)
 
 
 # ---- public API ------------------------------------------------------------------------------
@@ -166,7 +169,7 @@ def handle_owner_message(inbound: OwnerInbound, tools: Toolbox) -> OnboardingRes
 def _owner_message(inbound: OwnerInbound, tools: Toolbox, item: InboundItem) -> OnboardingResult:
     if not _owner_ok(tools, inbound):
         audit(tools, item, "non_owner_config_rejected", "", "sender is not the owner",
-              "only the owner's WhatsApp number may change config")
+              "only the owner's chat may change config")
         return OnboardingResult(handled=True)
 
     media = list(inbound.media or [])
@@ -291,7 +294,7 @@ def _approval_reply(approval_id: int, choice: Literal["1", "2", "3"], inbound: O
                     tools: Toolbox, item: InboundItem) -> OnboardingResult:
     if not _owner_ok(tools, inbound):
         audit(tools, item, "non_owner_config_rejected", "", "sender is not the owner",
-              "only the owner's WhatsApp number may decide a draft")
+              "only the owner's chat may decide a draft")
         return OnboardingResult(handled=True)
 
     audit(tools, item, "config_input_received", "", f"approval reply: {approval_id} {choice}",
@@ -397,7 +400,7 @@ def handle_undo(inbound: OwnerInbound, tools: Toolbox) -> OnboardingResult:
     try:
         if not _owner_ok(tools, inbound):
             audit(tools, item, "non_owner_config_rejected", "", "sender is not the owner",
-                  "only the owner's WhatsApp number may undo")
+                  "only the owner's chat may undo")
             return OnboardingResult(handled=True)
         if inbound.message_id:
             try:

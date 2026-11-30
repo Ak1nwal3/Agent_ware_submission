@@ -1,4 +1,4 @@
-"""Owner WhatsApp commands. Fixed regex grammar first, then focus/swipe task replies, then one router LLM call
+"""Owner chat commands. Fixed regex grammar first, then focus/swipe task replies, then one router LLM call
 for free text. Nothing the router returns is ever executed directly (rules 3, 9, 14).
 Owner replies and alerts are not blocked by the pause flag; customer-facing sends still are."""
 from __future__ import annotations
@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from backoffice.contracts.pipeline import InboundItem, Toolbox
 from backoffice.contracts.tools import OwnerInbound
 
-from . import owner_focus, owner_intent, owner_mail, owner_text as OT
+from . import owner_buttons as OB, owner_focus, owner_intent, owner_mail, owner_text as OT
 from . import proactive
 from .approvals import execute_approval, reject_approval
 from .audit import audit
@@ -21,7 +21,7 @@ _SWITCH = re.compile(r"^\s*(pause|resume)\s*[.!]?\s*$", re.I)
 _GREET = re.compile(r"^[\W_]*(hi|hello|hey|good\s+(morning|afternoon|evening))[\W_]*$", re.I)
 _COMMANDS = re.compile(r"^[\W_]*(commands?|help|menu|\?)[\W_]*$", re.I)
 _PENDING = re.compile(r"^[\W_]*(pending|tasks?|next|ongoing)[\W_]*$", re.I)
-_SKIP = re.compile(r"^[\W_]*skip[\W_]*$", re.I)
+_SKIP = re.compile(r"^[\W_]*skip(?:\s+#?(\d+))?[\W_]*$", re.I)  # "skip <id>" = a tapped card's Skip button
 _YES = re.compile(r"^[\W_]*(yes|ok|okay|approve|book it|send it|continue)[\W_]*$", re.I)
 _NO = re.compile(r"^[\W_]*(no|decline|reject|stop)[\W_]*$", re.I)
 _UNDO = re.compile(r"^\s*undo(\s+last\s+change)?\s*[.!]?\s*$", re.I)
@@ -40,9 +40,9 @@ def handle_owner_message(msg: OwnerInbound, tools: Toolbox) -> None:
         _say(tools, OT.command_failed())
 
 
-def _say(tools: Toolbox, text: str) -> None:
+def _say(tools: Toolbox, text: str, buttons=None) -> None:
     try:
-        tools.owner.send_to_owner(text)
+        OB.send(tools.owner, text, buttons)
     except Exception:
         pass
 
@@ -97,11 +97,25 @@ def _since(tools: Toolbox, key: str, now: datetime, days: int) -> datetime:
 def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
     now, st = tools.clock.now(), tools.store
     text = (msg.body or "").strip()
-    iid = f"whatsapp:{msg.message_id}" if msg.message_id else f"whatsapp:{int(msg.received_at.timestamp() * 1000)}"
-    item = InboundItem(id=iid, source="whatsapp", sender=msg.from_number, subject=text[:120], received_at=now)
+    tg = (msg.from_number or "").startswith("telegram:")
+    chan = "telegram" if tg else "whatsapp"
+    iid = f"{chan}:{msg.message_id}" if msg.message_id else f"{chan}:{int(msg.received_at.timestamp() * 1000)}"
+    item = InboundItem(id=iid, source=chan, sender=msg.from_number, subject=text[:120], received_at=now)
 
     def log(decision, result="", reason=""):
         audit(tools, item, decision, "owner.send", result, reason or "owner command")
+
+    if tg and not text and not msg.media:  # Telegram only: failed download, sticker, forward, unknown callback
+        if not (msg.message_id and st.audit_rows(iid)):  # retry of the same update: no second alert
+            log("owner_empty_ignored", "no text, no media", "nothing to act on")
+            _say(tools, OT.unreadable())
+        return
+
+    def menu() -> list:
+        try:
+            return OB.menu(bool(st.is_paused()))
+        except Exception:
+            return OB.menu(False)
 
     def pending() -> list:
         try:
@@ -125,7 +139,7 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
             return
         if _GREET.match(text):
             log("owner_greeting", "greeting shown", "owner command")
-            _say(tools, OT.greeting(tools.config, len(pending())))
+            _say(tools, OT.greeting(tools.config, len(pending())), menu())
             return
         if _COMMANDS.match(text):
             log("owner_commands_list", "commands shown", "owner command")
@@ -140,8 +154,10 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
                 owner_focus.clear(st)
                 _say(tools, OT.nothing_waiting())
             return
-        if _SKIP.match(text):
-            rows, fid = owner_focus.pending_sorted(st), owner_focus.focus_id(st)
+        sk = _SKIP.match(text)
+        if sk:
+            rows = owner_focus.pending_sorted(st)
+            fid = int(sk.group(1)) if sk.group(1) else owner_focus.focus_id(st)
             log("owner_skip", f"{len(rows)} pending", "owner command")
             if not rows:
                 owner_focus.clear(st)
@@ -278,6 +294,11 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
             log("owner_rejected", f"approval {aid} rejected", note or "nothing sent to the customer")
             _say(tools, OT.rejected(aid, note))
             return
+        if choice == "2" and not extra and tg:  # Edit tap: focus this task, the next typed message is the edit text
+            owner_focus.set_focus(tools, aid)
+            log("owner_edit:await_text", f"approval {aid}", "edit button tapped")
+            _say(tools, OT.tell_change())
+            return
         if choice == "2" and not extra:
             log("owner_edit:no_text", f"approval {aid}", "edit needs text")
             _say(tools, OT.needs_text(aid))
@@ -345,7 +366,7 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
             return
     elif intent.kind == "chat":
         log("owner_greeting", "greeting shown", "owner chat")
-        _say(tools, OT.greeting(tools.config, len(pending())))
+        _say(tools, OT.greeting(tools.config, len(pending())), menu())
         return
     elif intent.kind != "unclear" and owner_intent.handle(tools, item, intent):
         return

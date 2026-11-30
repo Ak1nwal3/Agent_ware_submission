@@ -90,6 +90,7 @@ _PATTERNS = [
     (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=\-]+"), "Bearer [REDACTED]"),
     (re.compile(r"(?i)\b([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSPHRASE)[A-Z0-9_]*)\s*[=:]\s*\S+"),
      r"\1=[REDACTED]"),
+    (re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{30,}"), "[REDACTED]"),  # Telegram bot token
     (re.compile(r"\b(?=[A-Za-z0-9+/_\-]*\d)(?=[A-Za-z0-9+/_\-]*[A-Za-z])[A-Za-z0-9+/_\-]{32,}={0,2}"), "[REDACTED]"),
 ]
 

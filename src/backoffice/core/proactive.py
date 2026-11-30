@@ -469,7 +469,7 @@ def _weekly_facts(tools: Toolbox, since: datetime, now: datetime) -> dict:
 
 
 def _send_owner_text(tools: Toolbox, item: InboundItem, text: str, decision: str, reason: str) -> ActResult:
-    """WhatsApp report through the queue-aware owner channel. Never raises."""
+    """Owner-chat report through the queue-aware owner channel. Never raises."""
     ctx = A.Ctx(item, tools)
     try:
         res = ctx.retry("owner.send", lambda: tools.owner.send_to_owner(text), {"text": text}, reason)
@@ -485,7 +485,7 @@ def _send_owner_text(tools: Toolbox, item: InboundItem, text: str, decision: str
 def send_daily_summary(tools: Toolbox, since: datetime, now: datetime) -> ActResult:
     cfg = tools.config
     day = local(cfg, now).strftime("%Y-%m-%d")
-    item = _item(f"job:daily:{day}", now, cfg.trust.owner_whatsapp, "daily summary")
+    item = _item(f"job:daily:{day}", now, OT.owner_key(cfg), "daily summary")
     try:
         facts = _daily_facts(tools, since, now)
         text = OT.daily_summary(cfg.business_name, local(cfg, now).strftime("%a %d %b"), **facts)
@@ -500,7 +500,7 @@ def send_weekly_report(tools: Toolbox, since: datetime, now: datetime) -> ActRes
     cfg = tools.config
     iso = local(cfg, now).isocalendar()
     week = f"{iso.year}-W{iso.week:02d}"
-    item = _item(f"job:weekly:{week}", now, cfg.trust.owner_whatsapp, "weekly report")
+    item = _item(f"job:weekly:{week}", now, OT.owner_key(cfg), "weekly report")
     try:
         facts = _weekly_facts(tools, since, now)
         text = OT.weekly_report(cfg.business_name, week, **facts)

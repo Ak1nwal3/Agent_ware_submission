@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 Weekday = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 AutonomyAction = Literal[
@@ -39,9 +39,16 @@ class Autonomy(BaseModel):
 
 
 class Trust(BaseModel):
-    owner_whatsapp: str = Field(pattern=r"^whatsapp:\+\d{6,15}$")  # only number that may command
+    owner_whatsapp: str | None = Field(None, pattern=r"^whatsapp:\+\d{6,15}$")  # Twilio: only number that may command
+    owner_telegram_id: int | None = None  # Telegram: numeric user id (not username) that may command
     owner_email_domains: list[str] = []  # lookalike detection compares against these
     known_contacts: list[str] = []
+
+    @model_validator(mode="after")
+    def _has_owner_identity(self) -> "Trust":
+        if self.owner_whatsapp is None and self.owner_telegram_id is None:
+            raise ValueError("trust needs owner_whatsapp or owner_telegram_id")
+        return self
 
 
 class FollowUps(BaseModel):

@@ -11,7 +11,7 @@ class ConsoleOwnerChannel:
         self._cfg = cfg
         self._n = 0
 
-    def send_to_owner(self, text: str) -> SendResult:
+    def send_to_owner(self, text: str, buttons=None) -> SendResult:
         line = f"[OWNER ALERT] {text}"
         enc = getattr(sys.stdout, "encoding", None) or "utf-8"
         print(line.encode(enc, errors="replace").decode(enc), flush=True)  # emoji must not crash cp1252 consoles
@@ -22,7 +22,8 @@ class ConsoleOwnerChannel:
         return False
 
     def is_owner(self, from_number: str) -> bool:
-        return from_number == self._cfg.trust.owner_whatsapp
+        owner = self._cfg.trust.owner_whatsapp
+        return owner is not None and from_number == owner
 
     def parse_inbound(self, form):
         raise NotImplementedError
