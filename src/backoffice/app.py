@@ -3,15 +3,17 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import hmac
 import html
 import json
 import os
+import time
 from pathlib import Path
 from urllib.parse import urlparse
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from .store.sqlite import SqliteStore
@@ -38,16 +40,47 @@ def get_toolbox():
     return _tools
 
 
-def require_token(request: Request) -> None:
-    """MONITOR_TOKEN via Bearer or Basic (any username); 503 if unset; rejects cross-site POSTs."""
+SESSION_COOKIE = "bo_session"
+SESSION_MAX_AGE = 43200
+NEXT_ALLOWED = ("/monitor", "/signup")
+
+
+def _sig(token: str, ts: str) -> str:
+    return hmac.new(token.encode(), ("session:" + ts).encode(), hashlib.sha256).hexdigest()
+
+
+def _make_session(token: str) -> str:
+    ts = str(int(time.time()))  # wall clock on purpose: demo mode must not shorten a session
+    return f"{ts}.{_sig(token, ts)}"
+
+
+def _valid_session(request: Request, token: str) -> bool:
+    try:
+        raw = request.cookies.get(SESSION_COOKIE, "")
+        parts = raw.split(".")
+        if len(parts) != 2 or not parts[0].isascii() or not parts[0].isdigit():
+            return False
+        ts, sig = parts
+        if not hmac.compare_digest(sig.encode(), _sig(token, ts).encode()):
+            return False
+        age = time.time() - int(ts)
+        return -60 <= age <= SESSION_MAX_AGE
+    except Exception:
+        return False
+
+
+def _cross_site(request: Request) -> bool:
+    origin = request.headers.get("origin")
+    return (request.headers.get("sec-fetch-site") == "cross-site"
+            or bool(origin and urlparse(origin).netloc != request.headers.get("host", "")))
+
+
+def _authorize(request: Request, redirect_to: str | None = None) -> None:
     token = os.environ.get("MONITOR_TOKEN", "")
     if not token:
         raise HTTPException(503, "MONITOR_TOKEN not configured")
-    if request.method == "POST":
-        origin = request.headers.get("origin")
-        if (request.headers.get("sec-fetch-site") == "cross-site"
-                or (origin and urlparse(origin).netloc != request.headers.get("host", ""))):
-            raise HTTPException(403, "cross-site request rejected")
+    if request.method == "POST" and _cross_site(request):
+        raise HTTPException(403, "cross-site request rejected")
     got = ""
     auth = request.headers.get("authorization", "")
     if auth.lower().startswith("bearer "):
@@ -57,8 +90,85 @@ def require_token(request: Request) -> None:
             got = base64.b64decode(auth[6:]).decode().partition(":")[2]
         except Exception:
             got = ""
-    if not hmac.compare_digest(got.encode(), token.encode()):
-        raise HTTPException(401, "unauthorized", headers={"WWW-Authenticate": 'Basic realm="monitor"'})
+    if hmac.compare_digest(got.encode(), token.encode()) or _valid_session(request, token):
+        return
+    if redirect_to and not auth and "text/html" in request.headers.get("accept", ""):
+        raise HTTPException(303, "sign in", headers={"Location": redirect_to})
+    raise HTTPException(401, "unauthorized", headers={"WWW-Authenticate": 'Basic realm="monitor"'})
+
+
+def require_token(request: Request) -> None:
+    """MONITOR_TOKEN via Bearer, Basic (any username) or the signed session cookie; 503 if unset;
+    rejects cross-site POSTs. Browsers asking for HTML on /monitor are redirected to /signin."""
+    _authorize(request, "/signin" if request.url.path == "/monitor" and request.method == "GET" else None)
+
+
+def _is_local_request(request: Request) -> bool:
+    if not request.client or request.client.host not in ("127.0.0.1", "::1"):
+        return False
+    host = request.headers.get("host", "")
+    hostname = host[1:host.index("]")] if host.startswith("[") and "]" in host else host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+    if hostname not in ("localhost", "127.0.0.1", "::1"):
+        return False
+    return not any(h in request.headers for h in ("x-forwarded-for", "x-forwarded-host", "forwarded"))
+
+
+def require_local_session(request: Request) -> None:
+    if not os.environ.get("MONITOR_TOKEN", ""):
+        raise HTTPException(503, "MONITOR_TOKEN not configured")
+    if request.method == "POST" and _cross_site(request):
+        raise HTTPException(403, "cross-site request rejected")
+    if not _is_local_request(request):
+        raise HTTPException(403, "local requests only")
+    _authorize(request, "/signin?next=/signup")
+
+
+def _safe_next(value: object) -> str:
+    return value if isinstance(value, str) and value in NEXT_ALLOWED else "/monitor"
+
+
+@app.post("/auth/login", include_in_schema=False)
+async def auth_login(request: Request):
+    token = os.environ.get("MONITOR_TOKEN", "")
+    if not token:
+        raise HTTPException(503, "MONITOR_TOKEN not configured")
+    if _cross_site(request):
+        raise HTTPException(403, "cross-site request rejected")
+    form = await request.form()
+    sent = form.get("token", "")
+    if not isinstance(sent, str) or not hmac.compare_digest(sent.encode(), token.encode()):
+        nxt = _safe_next(form.get("next"))
+        back = "/signin?error=1#error" if nxt == "/monitor" else f"/signin?next={nxt}&error=1#error"
+        return RedirectResponse(back, status_code=303)
+    resp = RedirectResponse(_safe_next(form.get("next")), status_code=303)
+    resp.set_cookie(SESSION_COOKIE, _make_session(token), max_age=SESSION_MAX_AGE, path="/",
+                    httponly=True, samesite="strict", secure=request.url.scheme == "https")
+    return resp
+
+
+@app.post("/auth/logout", include_in_schema=False)
+def auth_logout(request: Request):
+    if _cross_site(request):
+        raise HTTPException(403, "cross-site request rejected")
+    resp = RedirectResponse("/signin", status_code=303)
+    resp.delete_cookie(SESSION_COOKIE, path="/", httponly=True, samesite="strict",
+                       secure=request.url.scheme == "https")
+    return resp
+
+
+@app.post("/auth/google/connect", include_in_schema=False, dependencies=[Depends(require_local_session)])
+def auth_google_connect(request: Request):
+    from .tools import google_auth
+    snap = google_auth.connect_in_background()
+    if "text/html" in request.headers.get("accept", ""):
+        return RedirectResponse("/signup#status", status_code=303)
+    return JSONResponse(snap, status_code=202)
+
+
+@app.get("/auth/google/status", include_in_schema=False, dependencies=[Depends(require_local_session)])
+def auth_google_status():
+    from .tools import google_auth
+    return google_auth.connect_status()
 
 
 @app.get("/health")
@@ -114,6 +224,7 @@ def monitor():
     return (f'<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=5><title>Monitor</title>'
             f'<h1>Back-office agent: {"PAUSED" if paused else "running"}</h1>'
             f'<form method=post action=/{btn}><button>{btn.title()}</button></form>'
+            f'<form method=post action=/auth/logout><button>Sign out</button></form>'
             f'{badge}'
             f'<h2>Pending approvals</h2><table border=1><tr><th>id<th>action<th>why</tr>{appr}</table>'
             f'<p>Owner channel: {_channel_label()}</p>'
@@ -139,8 +250,11 @@ def landing_page():
 
 
 @app.get("/signin", include_in_schema=False)
-def signin_page():
-    return _page("signin.html")
+def signin_page(next: str = ""):
+    # `next` is reflected only if it is one of the fixed paths (never user text).
+    body = (WEB_DIR / "signin.html").read_text(encoding="utf-8")
+    nxt = next if next in NEXT_ALLOWED else ""
+    return HTMLResponse(body.replace('name="next" value=""', f'name="next" value="{nxt}"'))
 
 
 @app.get("/signup", include_in_schema=False)
@@ -163,6 +277,31 @@ def onboarding_page(slug: str):
     if slug not in ONBOARDING_SLUGS:
         raise HTTPException(404, "not found")
     return _page(f"onboarding/{ONBOARDING_SLUGS[ONBOARDING_SLUGS.index(slug)]}.html")
+
+
+# App sample pages (static, design sample data). GET only, no token, no store, no toolbox.
+# File names come from these tuples, never from the request. Run B adds the other names.
+APP_SLUGS = ("dashboard", "activity", "approvals", "integrations", "telegram")
+APP_SETTINGS = ("business", "services", "hours", "automation", "autonomy", "notifications", "telegram")
+
+
+@app.get("/app", include_in_schema=False)
+def app_index():
+    return _page("app/dashboard.html")
+
+
+@app.get("/app/{slug}", include_in_schema=False)
+def app_page(slug: str):
+    if slug not in APP_SLUGS:
+        raise HTTPException(404, "not found")
+    return _page(f"app/{APP_SLUGS[APP_SLUGS.index(slug)]}.html")
+
+
+@app.get("/app/settings/{section}", include_in_schema=False)
+def app_settings_page(section: str):
+    if section not in APP_SETTINGS:
+        raise HTTPException(404, "not found")
+    return _page(f"app/settings-{APP_SETTINGS[APP_SETTINGS.index(section)]}.html")
 
 
 def _handle_owner(form: dict, tools) -> None:
@@ -279,31 +418,6 @@ def build_toolbox():
 def _audit_startup(tools) -> None:
     """Best-effort audit row so the demo mode state is visible on /monitor and in traces."""
     try:
-# App sample pages (static, design sample data). GET only, no token, no store, no toolbox.
-# File names come from these tuples, never from the request. Run B adds the other names.
-APP_SLUGS = ("dashboard", "activity", "approvals", "integrations", "telegram")
-APP_SETTINGS = ("business", "services", "hours", "automation", "autonomy", "notifications", "telegram")
-
-
-@app.get("/app", include_in_schema=False)
-def app_index():
-    return _page("app/dashboard.html")
-
-
-@app.get("/app/{slug}", include_in_schema=False)
-def app_page(slug: str):
-    if slug not in APP_SLUGS:
-        raise HTTPException(404, "not found")
-    return _page(f"app/{APP_SLUGS[APP_SLUGS.index(slug)]}.html")
-
-
-@app.get("/app/settings/{section}", include_in_schema=False)
-def app_settings_page(section: str):
-    if section not in APP_SETTINGS:
-        raise HTTPException(404, "not found")
-    return _page(f"app/settings-{APP_SETTINGS[APP_SETTINGS.index(section)]}.html")
-
-
         from .contracts.pipeline import InboundItem
         from .core.audit import audit
         now = tools.clock.now()

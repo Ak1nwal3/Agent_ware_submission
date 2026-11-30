@@ -514,3 +514,11 @@ dl { margin: 0; }
 .bubble .acts .btn { cursor: default; }
 .bubble .acts .btn-primary:hover { background: var(--text); }
 .bubble .acts .btn-secondary:hover { border-color: var(--border); }
+
+/* local auth */
+.err { display: none; margin-top: 12px; font-size: 13px; color: #B42318; }
+.err:target { display: block; }
+.status { margin-top: 16px; font-size: 14px; color: var(--muted); min-height: 1.4em; }
+.status a { color: var(--text); text-decoration: underline; }
+.status.ok { color: #067647; }
+.status.bad { color: #B42318; }
