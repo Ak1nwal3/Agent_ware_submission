@@ -279,6 +279,31 @@ def build_toolbox():
 def _audit_startup(tools) -> None:
     """Best-effort audit row so the demo mode state is visible on /monitor and in traces."""
     try:
+# App sample pages (static, design sample data). GET only, no token, no store, no toolbox.
+# File names come from these tuples, never from the request. Run B adds the other names.
+APP_SLUGS = ("dashboard", "activity", "approvals", "integrations", "telegram")
+APP_SETTINGS = ("business", "services", "hours", "automation", "autonomy", "notifications", "telegram")
+
+
+@app.get("/app", include_in_schema=False)
+def app_index():
+    return _page("app/dashboard.html")
+
+
+@app.get("/app/{slug}", include_in_schema=False)
+def app_page(slug: str):
+    if slug not in APP_SLUGS:
+        raise HTTPException(404, "not found")
+    return _page(f"app/{APP_SLUGS[APP_SLUGS.index(slug)]}.html")
+
+
+@app.get("/app/settings/{section}", include_in_schema=False)
+def app_settings_page(section: str):
+    if section not in APP_SETTINGS:
+        raise HTTPException(404, "not found")
+    return _page(f"app/settings-{APP_SETTINGS[APP_SETTINGS.index(section)]}.html")
+
+
         from .contracts.pipeline import InboundItem
         from .core.audit import audit
         now = tools.clock.now()
