@@ -5,6 +5,7 @@ import argparse
 import base64
 import hmac
 import html
+import json
 import os
 from urllib.parse import urlparse
 
@@ -113,8 +114,13 @@ def monitor():
             f'<form method=post action=/{btn}><button>{btn.title()}</button></form>'
             f'{badge}'
             f'<h2>Pending approvals</h2><table border=1><tr><th>id<th>action<th>why</tr>{appr}</table>'
-            f'<h2>Queued owner messages (24h window)</h2><p>window closed: delivered when the owner next messages</p><ul>{q}</ul>'
+            f'<p>Owner channel: {_channel_label()}</p>'
+            f'<h2>Queued owner messages ({_channel_label()})</h2><p>window closed or send failed: delivered when the owner next messages</p><ul>{q}</ul>'
             f'<h2>Recent audit</h2><table border=1><tr><th>time<th>decision<th>tool<th>result<th>why<th>flags</tr>{rows}</table>')
+
+
+def _channel_label() -> str:
+    return "Telegram" if os.environ.get("OWNER_CHANNEL", "twilio").lower() == "telegram" else "WhatsApp"
 
 
 def _handle_owner(form: dict, tools) -> None:
@@ -145,6 +151,32 @@ async def twilio_webhook(request: Request, background: BackgroundTasks):
         tools.store.set_last_owner_message_at(tools.clock.now())
         background.add_task(_handle_owner, form, tools)
     return Response('<?xml version="1.0" encoding="UTF-8"?><Response></Response>', media_type="text/xml")
+
+
+@app.post("/webhooks/telegram")
+async def telegram_webhook(request: Request, background: BackgroundTasks):
+    tools = get_toolbox()
+    verify = getattr(tools.owner, "verify_signature", None)
+    if verify is None or not verify("", {}, request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")):
+        raise HTTPException(403, "bad secret")  # before any parsing (rule 15)
+    raw = (await request.body()).decode("utf-8", "replace")
+    try:  # peek the sender only; media download happens in the background task
+        upd = json.loads(raw)
+        sender = next((upd[k]["from"]["id"] for k in ("message", "callback_query") if k in upd), None)
+    except (ValueError, KeyError, TypeError):
+        return {"ok": True}  # valid secret but unusable body: 200 so Telegram doesn't retry
+    frm = f"telegram:{sender}" if sender is not None else ""
+    if not tools.owner.is_owner(frm):
+        from .contracts.pipeline import InboundItem
+        from .core.audit import audit
+        now = tools.clock.now()
+        audit(tools, InboundItem(id=f"telegram:{int(now.timestamp() * 1000)}", source="telegram",
+                                 sender=frm, subject="(content not logged)", received_at=now),
+              "ignored", "", "no reply sent", "only the owner can give commands", ["non_owner_command"])
+    else:
+        tools.store.set_last_owner_message_at(tools.clock.now())
+        background.add_task(_handle_owner, {"update": raw}, tools)
+    return {"ok": True}
 
 
 def _build_docs_or_none(cfg, store, clock):

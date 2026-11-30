@@ -1,8 +1,9 @@
-"""Every owner-bound WhatsApp string lives here. Pure functions. Untrusted text goes through esc();
+"""Every owner-bound chat string lives here. Pure functions. Untrusted text goes through esc();
 prices come only from config (rule 2). Emoji are unicode escapes so source stays ASCII."""
 from __future__ import annotations
 
 from datetime import datetime
+import os
 import re
 import unicodedata
 
@@ -27,6 +28,14 @@ def esc(text: str | None, n: int = 120) -> str:
     t = safe_text(re.sub(r"\s+", " ", t).strip())
     t = re.sub(r"[*_~`]", "", t).strip()
     return t if len(t) <= n else t[: n - 1].rstrip() + "\u2026"
+
+
+def owner_key(cfg) -> str:
+    """The owner's id in the form the channel puts in OwnerInbound.from_number."""
+    t = cfg.trust
+    if t.owner_telegram_id and os.environ.get("OWNER_CHANNEL", "").strip().lower() == "telegram":
+        return f"telegram:{t.owner_telegram_id}"
+    return t.owner_whatsapp or f"telegram:{t.owner_telegram_id}"
 
 
 def fmt_when(cfg, dt) -> str:
@@ -228,7 +237,7 @@ _CAP = 1200
 
 def profile(cfg) -> list[str]:
     """Business profile from live config, as one or more messages (each under the cap, split on line breaks)."""
-    c, num = cfg.contact, cfg.trust.owner_whatsapp
+    c, num = cfg.contact, owner_key(cfg)
     head = [f"{CLIP} *{esc(cfg.business_name, 60)}*", f"*Assistant:* {esc(cfg.assistant_name, 40)}"]
     for label, v in (("Email", c.email), ("Phone", c.phone), ("Address", c.address)):
         if v:
@@ -279,7 +288,7 @@ def sheets_created(url: str) -> str:
 
 
 CAL = "\U0001F4C5"
-_REPORT_CAP = 1400  # WhatsApp message limit; reports are counts only, never customer text
+_REPORT_CAP = 1400  # chat message limit; reports are counts only, never customer text
 
 
 def today_agenda(cfg, day, rows, pending_count: int) -> str:
@@ -332,6 +341,8 @@ def already(i, decision): return f"{INFO} *#{i} already {esc(decision, 20)}*"
 def needs_text(i): return f"{PEN} *#{i} needs text*\nSend: *{i} 2 your reply text*"
 def unsupported(i): return f"{INFO} *#{i} not supported yet*"
 def command_failed(): return f"{NO} *Command failed*\nNothing was changed."
+def unreadable(): return ("I couldn't read that message (voice note, photo or forwarded message?). "
+                          "Please send it again as text, voice or photo.")
 
 
 # ---- focus mode, notes, research, owner questions, email-customers plan ----------------------------
@@ -348,6 +359,7 @@ def research_unavailable(): return f"{INFO} *Research is not available right now
 def research_paused(): return f"{PAUSE} *Not done:* I am paused. Send *resume* first."
 def research_summary(answer): return f"{INFO} *Research*\n\n{esc(answer, 400)}\n\nSaved to your Research doc."
 def intent_unclear(text): return commands(text)
+def tell_change(): return f"{PEN} Tell me what to change."
 def plan_edit(): return f"{PEN} Send me the new instruction and I will make a new preview. This one is still waiting."
 
 

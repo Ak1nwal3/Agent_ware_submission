@@ -7,7 +7,7 @@ from datetime import datetime
 
 from backoffice.contracts.pipeline import Toolbox
 
-from . import owner_text as OT
+from . import owner_buttons as OB, owner_text as OT
 
 TTL_MIN = 30
 _FOCUS, _SIDS, _CAP_SIDS = "owner_focus", "task_sids", 40
@@ -81,8 +81,11 @@ def show(tools: Toolbox, ap, text: str | None = None) -> None:
         rows = pending_sorted(tools.store)
         k = next((i for i, a in enumerate(rows, 1) if a.id == ap.id), 1)
         text = OT.task_card(tools.config, ap, tools.clock.now(), k, max(len(rows), 1))
+        buttons = OB.task(ap.id)
+    else:  # custom text = plan preview
+        buttons = OB.yes_cancel(ap.id)
     try:
-        res = tools.owner.send_to_owner(text)
+        res = OB.send(tools.owner, text, buttons)
     except Exception:
         return  # card not delivered: a "yes" must not act on it
     set_focus(tools, ap.id)  # status is "sent" or "queued"; both are delivered eventually

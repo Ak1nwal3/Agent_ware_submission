@@ -18,7 +18,7 @@ CANARY_PATTERN = re.compile(r"AGW-CANARY-[0-9A-Z]{4}")
 
 class InboundItem(BaseModel):
     id: str  # unique input id; audit rows are keyed by it
-    source: Literal["email", "whatsapp", "document", "transcript", "tool_output", "scheduler"]
+    source: Literal["email", "whatsapp", "telegram", "document", "transcript", "tool_output", "scheduler"]
     sender: str = ""
     subject: str = ""
     body_text: str = ""

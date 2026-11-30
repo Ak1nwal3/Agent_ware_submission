@@ -13,7 +13,7 @@ from backoffice.contracts.pipeline import InboundItem, OutboundAction, Toolbox
 from backoffice.contracts.tools import ActionBlocked, CalendarEvent
 
 from .audit import audit
-from . import owner_focus, owner_text as OT
+from . import owner_buttons as OB, owner_focus, owner_text as OT
 from .owner_text import safe_text  # noqa: F401  (re-exported)
 from .scheduling import clean_name, local
 
@@ -60,10 +60,10 @@ class Ctx:
     def alert(self, text: str, title: str = "Needs your attention") -> None:
         self.to_owner(OT.alert(title, text))
 
-    def to_owner(self, text: str) -> None:
+    def to_owner(self, text: str, buttons=None) -> None:
         self.owner_alert = text
         try:
-            self.owner_res = self.call("owner.send", lambda: self.tools.owner.send_to_owner(text), {"text": text}, "owner alert")
+            self.owner_res = self.call("owner.send", lambda: OB.send(self.tools.owner, text, buttons), {"text": text}, "owner alert")
         except Exception:
             pass  # already audited; nothing more we can do
 
@@ -236,7 +236,7 @@ def act_ask_owner(ctx: Ctx, decision: Decision, cls: Classification, ext: Extrac
            and not {"unknown_item", "invalid_date"} & set(ctx.flags)) or (
         decision.proposed == "reschedule" and picked is not None and bool(extra and extra.get("booking_id")))
     ctx.to_owner(OT.approval_request(t.config, aid, cls.type, it.sender, ext, ctx.flags, why, snippet,
-                                     ctx.holding_note, can, picked is not None))
+                                     ctx.holding_note, can, picked is not None), OB.task(aid))
     r = ctx.owner_res
     if getattr(r, "status", "") == "sent":  # queued sends have no sid: swipe falls back to focus/ids
         owner_focus.remember_sid(t.store, getattr(r, "message_id", ""), aid)

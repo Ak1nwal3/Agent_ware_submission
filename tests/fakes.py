@@ -257,9 +257,11 @@ class FakeOwner:
     def __init__(self, calls: list, cfg: BusinessConfig):
         self.calls, self.cfg, self.alerts = calls, cfg, []
         self.ids: list[str] = []  # one distinct message_id per send, like Twilio
+        self.buttons: list = []  # buttons passed with each send (None when plain), parallel to alerts
 
-    def send_to_owner(self, text):
+    def send_to_owner(self, text, buttons=None):
         self.alerts.append(text)
+        self.buttons.append(buttons)
         mid = f"OWN{len(self.alerts)}"
         self.ids.append(mid)
         self.calls.append(("owner.send", {"text": text}, "sent"))
