@@ -35,13 +35,40 @@ Section 1 ticks mean the code exists, the tests pass (677 passed), and the revie
 - [ ] Connect the two placeholder Google buttons. Owner: runtime-builder. Source: `src/backoffice/monitor/web/signin.html` (the "Continue with Google" link), `src/backoffice/monitor/web/signup.html` (the "Sign up with Google" link). Both carry `data-todo="connect-auth"` and `href="#"` today, so they do nothing.
 - [ ] Write the auth tests. Owner: tester. Source: `tests/` (file name set in the architect plan).
 
-## 3. Web onboarding (not built)
+## 3. Web onboarding
 
-- [ ] Build the six onboarding screens from the Pen file as pages. Owner: runtime-builder. Source: `agentware_frontend.pen` (confirm the six frame names in the Pen file first).
-- [ ] Build the WhatsApp number verification step. Owner: runtime-builder. Source: `agentware_frontend.pen` (variant notes). Blocked by the variant decision in section 6.
-- [ ] Add a web upload endpoint for voice notes and images. Owner: runtime-builder. Source: `src/backoffice/app.py`. Today media arrives only through WhatsApp: `src/backoffice/channels/twilio_whatsapp.py`.
-- [ ] Add a web transcription path for voice notes. Owner: core-builder. Source: `src/backoffice/core/openai_client.py`. Today transcription runs only for WhatsApp voice notes.
+The seven onboarding pages exist. They are static. They show sample data. They do not save anything.
+
+- [x] Build the seven onboarding screens as static pages. Owner: runtime-builder. Source: `src/backoffice/monitor/web/onboarding/` (`welcome.html`, `profile.html`, `services.html`, `hours.html`, `rules.html`, `telegram.html`, `review.html`, `onboarding.js`). Routes: `src/backoffice/app.py` (`onboarding_index()`, `onboarding_page()`). Tests: `tests/test_onboarding_pages.py` (67 test functions). Plan: `docs/plans/m6-onboarding.md`. Review: `docs/reviews/m6-onboarding.md`. The two BLOCKING review items are closed (`tests/test_onboarding_pages.py`, function `test_telegram_webhook_without_secret_rejected` and `test_page_get_writes_no_audit_rows`).
+- [ ] Add a web upload endpoint for voice notes and images. Owner: runtime-builder. Source: `src/backoffice/app.py`. Media arrives only through WhatsApp today: `src/backoffice/channels/twilio_whatsapp.py`. The owner channel is moving to Telegram (section 10).
+- [ ] Add a web transcription path for voice notes. Owner: core-builder. Source: `src/backoffice/core/openai_client.py`. Transcription runs only for owner voice notes today.
 - [ ] Decide the rule 14 exception for web onboarding. Owner: architect. Source: `AGENTS.md` (rule 14), `docs/SPEC.md` §3a, `src/backoffice/onboarding/service.py`.
+- [ ] Wire the onboarding pages to real save. Owner: runtime-builder, with core-builder for `onboarding/`. Source: the seven pages in `src/backoffice/monitor/web/onboarding/`, `src/backoffice/app.py`. Nothing saves today. Depends on the rule 14 decision above.
+- [ ] Connect the Telegram link step. Status: planned. Owner: runtime-builder and integrations-builder. Source: `src/backoffice/monitor/web/onboarding/telegram.html` (elements with `data-todo="connect-telegram"`), section 10.2. The page is a placeholder.
+
+### 3.1 Copy that claims more than the static pages do
+
+Each item needs a lead decision: keep, change, or remove. Do not let an agent decide.
+
+- [ ] "Saved just now". Source: footer `saved` span in `profile.html`, `services.html`, `hours.html`, `rules.html`, `review.html`. Nothing is saved.
+- [ ] "This page updates by itself." Source: `telegram.html`, `data-sub` of the `connect` state. No live link check exists.
+- [ ] "Drop a photo here, or choose one." Source: image-ready panel heading in `profile.html`, `services.html`, `hours.html`, `rules.html`. No upload exists.
+- [ ] "Your setup is saved." Source: `telegram.html`, `data-reason="unreachable"` block. Nothing is saved yet.
+- [ ] "Skip to the form" on pages with no form. Source: `welcome.html:43`, `telegram.html:43`, `review.html:43`.
+- [ ] Contradiction on `review.html`: "Saved just now" (footer) and "Nothing is saved to your profile until you confirm" (sub-heading). Both cannot stay.
+- [ ] Derived copy that is not in the Pen frames. Source: `data-show="image-filled"` banners and tags ("Filled from an image", "Filled from your image", "From image") in `profile.html`, `services.html`, `hours.html`, `rules.html`. The voice banners ("Filled from a voice note") claim a voice path that is not built.
+- [ ] Derived copy that is not in the Pen frames. Source: "Playback is not part of this sample" (visually hidden text) in `profile.html`, `services.html`, `hours.html`, `rules.html`.
+
+### 3.2 Open NITs from docs/reviews/m6-onboarding.md
+
+- [ ] NIT 3 (partly open). A timer still changes the voice state with no user action. It still announces the change. Focus moves only after a user action. Source: `onboarding.js` `motion()`.
+- [ ] NIT 5. "Copy link" has no selection fallback. It shows "Copy not available". Source: `onboarding.js` `copySample()`.
+- [ ] NIT 6. Derived copy is not from the Pen frames. Lead must approve or send back. Source: see 3.1.
+- [ ] NIT 7. "Skip to the form" text on pages with no form. Change the text to "Skip to content". Source: see 3.1.
+- [ ] NIT 9. Sample data conflicts in the image-filled services state. The attention cards show "Duration not mentioned" and the value 2,000. Source: `services.html` (attention cards).
+- [ ] NIT 11. No guard for pages with no states. Welcome and review have no `data-default`. Add `if (!states.length) return;`. Source: `onboarding.js` (`states`, `data-default`).
+- [ ] NIT 4 (Telegram part). "Send a test message" and "Open Telegram again" do nothing. Source: `telegram.html` (`data-todo="send-test"`, `data-todo="connect-telegram"`). Closes with the Telegram link step.
+- [x] NIT 4 (add-row part). The second add button has `id="add-card"`. Source: `services.html`, `onboarding.js` `addCard()`.
 
 ## 4. Monitor page
 
