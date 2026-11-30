@@ -13,7 +13,9 @@ from .sheets import NullSheets
 
 def build_tools(cfg, store, clock):
     return (GuardedMail(GmailClient(), store, cfg, clock),
-            GuardedCalendar(GoogleCalendarClient(cfg), store),
+            # live config: an onboarding apply can change hours/buffer after start-up (rule 14)
+            GuardedCalendar(GoogleCalendarClient(cfg, cfg_provider=lambda: store.get_config() or cfg),
+                            store),
             GuardedSheets(NullSheets(), store))
 
 

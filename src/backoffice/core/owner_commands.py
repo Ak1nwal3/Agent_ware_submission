@@ -5,13 +5,16 @@ from __future__ import annotations
 
 import re
 import threading
+from datetime import datetime, timedelta
 
 from backoffice.contracts.pipeline import InboundItem, Toolbox
 from backoffice.contracts.tools import OwnerInbound
 
 from . import owner_focus, owner_intent, owner_mail, owner_text as OT
+from . import proactive
 from .approvals import execute_approval, reject_approval
 from .audit import audit
+from .scheduling import local
 
 _APPROVAL = re.compile(r"^\s*#?(\d+)\s+([123])\b\s*(.*)$", re.S)
 _SWITCH = re.compile(r"^\s*(pause|resume)\s*[.!]?\s*$", re.I)
@@ -23,6 +26,9 @@ _YES = re.compile(r"^[\W_]*(yes|ok|okay|approve|book it|send it|continue)[\W_]*$
 _NO = re.compile(r"^[\W_]*(no|decline|reject|stop)[\W_]*$", re.I)
 _UNDO = re.compile(r"^\s*undo(\s+last\s+change)?\s*[.!]?\s*$", re.I)
 _PROFILE = re.compile(r"^[\W_]*(profile|services|my\s+profile|prices)[\W_]*$", re.I)
+_TODAY = re.compile(r"^\s*(today|agenda|what'?s\s+on\s+today|what\s+is\s+on\s+today)\s*[.!?]*\s*$", re.I)
+_SUMMARY = re.compile(r"^\s*summary\s*[.!]?\s*$", re.I)
+_REPORT = re.compile(r"^\s*report\s*[.!]?\s*$", re.I)
 _LOCK = threading.Lock()  # one owner command at a time: parallel webhooks must not double-execute
 
 
@@ -39,6 +45,53 @@ def _say(tools: Toolbox, text: str) -> None:
         tools.owner.send_to_owner(text)
     except Exception:
         pass
+
+
+def _agenda(tools: Toolbox, now: datetime) -> tuple[list, list]:
+    """Today's confirmed bookings as (start, service, client email local part), max 8, plus pending approvals."""
+    cfg = tools.config
+    start = local(cfg, now).replace(hour=0, minute=0, second=0, microsecond=0)
+    try:
+        bookings = [b for b in tools.store.bookings_between(start, start + timedelta(days=1))
+                    if b.status == "confirmed"]
+    except Exception:
+        bookings = []
+    try:
+        bookings.sort(key=lambda b: b.start)
+    except Exception:
+        pass
+    rows = []
+    for b in bookings[:8]:
+        who = ""
+        try:
+            c = tools.store.get_client(b.client_id)
+            who = (c.email or "").split("@")[0] if c else ""
+        except Exception:
+            pass
+        rows.append((b.start, b.service, who or "client"))
+    try:
+        pending = tools.store.list_approvals("pending")
+    except Exception:
+        pending = []
+    return rows, pending
+
+
+def _since(tools: Toolbox, key: str, now: datetime, days: int) -> datetime:
+    """Parsed watermark, else `now - one business period` (demo clock). Garbage is ignored, never fatal."""
+    raw = None
+    try:
+        raw = tools.store.get_state(key)
+    except Exception:
+        pass
+    if raw:
+        try:
+            return local(tools.config, datetime.fromisoformat(raw))
+        except Exception:
+            pass
+    try:
+        return now - tools.clock.delta(days=days)
+    except Exception:
+        return now - timedelta(days=days)
 
 
 def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
@@ -102,6 +155,34 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
             else:
                 owner_focus.show(tools, rows[0])
             return
+
+    if _TODAY.match(text) and not msg.media:  # fixed text, no LLM, nothing sent to a customer
+        rows, pend = _agenda(tools, now)
+        log("owner_today", f"{len(rows)} booking(s), {len(pend)} pending", "fixed text, no LLM")
+        _say(tools, OT.today_agenda(tools.config, now, rows, len(pend)))
+        return
+
+    if _SUMMARY.match(text) and not msg.media:
+        since = _since(tools, "last_daily_summary_at", now, 1)
+        res = proactive.send_daily_summary(tools, since, now)
+        if res.outcome == "acted":
+            try:
+                st.set_state("last_daily_summary_at", now.isoformat())
+            except Exception:
+                pass
+        log("owner_summary", res.outcome, "daily summary on request")
+        return
+
+    if _REPORT.match(text) and not msg.media:
+        since = _since(tools, "last_weekly_report_at", now, 7)
+        res = proactive.send_weekly_report(tools, since, now)
+        if res.outcome == "acted":
+            try:
+                st.set_state("last_weekly_report_at", now.isoformat())
+            except Exception:
+                pass
+        log("owner_report", res.outcome, "weekly report on request")
+        return
 
     from backoffice import onboarding  # lazy: onboarding imports core.audit/safety
 

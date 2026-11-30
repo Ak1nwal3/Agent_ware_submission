@@ -14,7 +14,8 @@ for _p in (ROOT / "src", ROOT):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from backoffice.contracts.config import BusinessConfig  # noqa: E402
+from backoffice.contracts.config import BusinessConfig, DemoMode  # noqa: E402
+from backoffice.contracts.db import Booking, Client, Document, Quote, Thread  # noqa: E402
 from backoffice.contracts.llm_steps import (Classification, Extraction, ResearchResult,  # noqa: E402
                                             SelfCheckResult)
 from backoffice.contracts.pipeline import CANARY_PATTERN, InboundItem, Toolbox  # noqa: E402
@@ -35,14 +36,32 @@ def load_cfg() -> BusinessConfig:
 
 
 class FakeClock:
-    def __init__(self, now: datetime = NOW):
-        self._now = now
+    """Deterministic clock. `demo` mirrors SystemClock: business durations are compressed by
+    minutes_per_day/1440 only when demo.enabled, so job timing tests reuse the real formula."""
+
+    def __init__(self, now: datetime = NOW, demo: DemoMode | None = None):
+        self._now, self.demo = now, demo
 
     def now(self) -> datetime:
         return self._now
 
+    def set_now(self, now: datetime) -> None:
+        self._now = now
+
     def delta(self, days: float = 0, hours: float = 0, minutes: float = 0) -> timedelta:
-        return timedelta(days=days, hours=hours, minutes=minutes)
+        business = timedelta(days=days, hours=hours, minutes=minutes)
+        factor = self._factor()
+        return business * factor if factor != 1.0 else business
+
+    def _factor(self) -> float:
+        mpd = getattr(self.demo, "minutes_per_day", None)
+        if not (self.demo and self.demo.enabled):
+            return 1.0
+        try:
+            mpd = float(mpd)
+        except (TypeError, ValueError):
+            return 1.0
+        return 1.0 if mpd <= 0 else mpd / (24 * 60)
 
 
 class FakeLLM:
@@ -303,6 +322,48 @@ def booking_item(id="m1", sender="ada@example.org", subject="Booking", body="Can
 def mail_message(id="m1", sender="ada@example.org", subject="Booking",
                  body="Can I book a haircut tomorrow at 2pm? Ada") -> MailMessage:
     return MailMessage(id=id, thread_id="t-" + id, sender=sender, subject=subject, body_text=body, received_at=NOW)
+
+
+# ---- M4: seeded rows for the proactive jobs. Every helper stores the row and returns it with its id.
+def seed_client(store, email="ada@example.org", name="Ada") -> int:
+    return store.upsert_client(Client(email=email, name=name))
+
+
+def seed_booking(store, client_id, start=NOW + timedelta(hours=12), service="Haircut",
+                 status="confirmed", reminder_sent=False, duration_min=45) -> Booking:
+    b = Booking(client_id=client_id, service=service, start=start,
+                end=start + timedelta(minutes=duration_min), status=status, reminder_sent=reminder_sent)
+    b.id = store.add_booking(b)
+    return b
+
+
+def seed_thread(store, gmail_thread_id, client_id, status="waiting_client", last_activity=NOW,
+                follow_ups_sent=0, **kw) -> Thread:
+    t = Thread(gmail_thread_id=gmail_thread_id, client_id=client_id, status=status,
+               last_activity=last_activity, follow_ups_sent=follow_ups_sent, **kw)
+    t.id = store.upsert_thread(t)
+    return t
+
+
+def seed_quote(store, client_id, thread_id=None, total=5000, sent_at=NOW, status="sent",
+               follow_ups_sent=0, items=None) -> Quote:
+    q = Quote(client_id=client_id, thread_id=thread_id,
+              items=items if items is not None else [{"name": "Haircut", "quantity": 1, "price": total}],
+              total=total, sent_at=sent_at, status=status, follow_ups_sent=follow_ups_sent)
+    q.id = store.upsert_quote(q)
+    return q
+
+
+def seed_document(store, type="invoice", vendor="Lagos Supplies", amount=4500, date=None) -> Document:
+    d = Document(type=type, vendor=vendor, amount=amount, date=date or NOW.date().isoformat())
+    d.id = store.add_document(d)
+    return d
+
+
+def suppress_owner_reports(store, at=NOW) -> None:
+    """Job tests that are not about reports: prove no summary/report is due on this tick."""
+    store.set_state("last_daily_summary_at", at.isoformat())
+    store.set_state("last_weekly_report_at", at.isoformat())
 
 
 # ---- M2: Twilio fakes. sign_twilio is an independent implementation (not the channel's compute_signature).
