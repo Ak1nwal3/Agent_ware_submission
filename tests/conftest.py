@@ -12,8 +12,13 @@ import pytest  # noqa: E402
 
 @pytest.fixture(autouse=True)
 def _no_dotenv_owner(monkeypatch):
-    """google_auth runs load_dotenv() at import (collection time); keep the real owner number out of every test."""
+    """google_auth runs load_dotenv() at import (collection time); keep the real owner ids out of every test.
+
+    Both keys matter: config_loader lets the env override the yaml, so a leaked OWNER_TELEGRAM_ID makes
+    load_or_seed_config() disagree with the yaml (test_store) depending on test order.
+    """
     monkeypatch.delenv("OWNER_WHATSAPP", raising=False)
+    monkeypatch.delenv("OWNER_TELEGRAM_ID", raising=False)
 
 
 @pytest.fixture(autouse=True)
