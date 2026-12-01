@@ -144,10 +144,38 @@ class Store(Protocol):
     # writing config/ (architect-owned). save_config must be atomic (a failed apply changes nothing).
     def get_config(self) -> BusinessConfig | None: ...
     def save_config(self, cfg: BusinessConfig) -> None: ...
-    # small key/value state (owner focus, task sid map, doc ids)
+    # small key/value state (owner focus, task sid map, doc ids). No new tables: new state uses new keys.
+    # Reserved key names: "paused", "last_owner_message_at", "config_json" (store internals, never touch);
+    # "tg_link", "tg_owner" (Telegram connect, plan m6-onboarding-live); "onb_staged:<section>", "onb_submit"
+    # (web onboarding staging); "svc_off:gmail|calendar|sheets|docs" ("1" = switched off), "google_account",
+    # "google_account_last", "google_change_notice", "google_stale_approvals", "google_restart_needed",
+    # "poll_skip" (plan m6-google-link). Never store tokens or secrets in kv.
+    # Meaning of each google-link / pause-notice key:
+    #   "svc_off:<name>"          "1" = owner switched that Google service off (gmail|calendar|sheets|docs)
+    #   "google_account"          email of the currently linked Google account ("" = unlinked)
+    #   "google_account_last"     last known linked email, kept after unlink to detect an account change
+    #   "google_change_notice"    JSON notice for the monitor card after an account change ("" = dismissed)
+    #   "google_stale_approvals"  JSON list of approval ids raised under the previous account (Approve refused)
+    #   "google_restart_needed"   "1" = a restart is needed for the new Google link to take effect
+    #   "poll_skip"               reason the Gmail poll is being skipped ("" = polling normally); dedupes notices
+    #   "jobs_held"               reason scheduled jobs are held (e.g. Gmail off / unlinked); "" = running
+    #   "sheets_id"               id of the Sheets spreadsheet the agent created or uses
+    #   "sheets_url"              URL of that spreadsheet, shown to the owner once
+    #   "sheets_told"             "1" = owner already told the spreadsheet URL
+    #   "notes_doc_id"            id of the "Back-Office Notes" Google Doc
+    #   "research_doc_id"         id of the "Back-Office Research" Google Doc
+    #   (sheets_* and *_doc_id are cleared on Google account change)
+    # Other existing keys: "tg_reply_window" (JSON Telegram reply rate-limit window), "owner_focus"
+    # (JSON approval the owner is replying about), "task_sids" (JSON task sid map).
+    # kv_get returns None for a missing key; an empty string means cleared.
     def kv_get(self, k: str) -> str | None: ...
     def kv_set(self, k: str, v: str) -> None: ...
     def list_clients(self) -> list[Client]: ...
+    def clear_sheets_refs(self) -> int:
+        """Blank sheets_row on every client (and quote/document rows if stored). Returns the number of
+        clients cleared. Used when the Google account changes so old row numbers are not written into
+        the new spreadsheet."""
+        ...
     # config versions (undo)
     def add_config_version(self, v: ConfigVersion) -> int: ...
     def get_config_version(self, version_id: int) -> ConfigVersion | None: ...

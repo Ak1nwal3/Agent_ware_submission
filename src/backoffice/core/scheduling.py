@@ -7,7 +7,9 @@ from zoneinfo import ZoneInfo
 
 from backoffice.contracts.config import BusinessConfig, Service
 from backoffice.contracts.llm_steps import Extraction
-from backoffice.contracts.tools import CalendarClient
+from backoffice.contracts.tools import ActionBlocked, CalendarClient
+
+from .blocked import calendar_hold
 
 _DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
@@ -78,7 +80,9 @@ def render_time_question(cfg: BusinessConfig, calendar: CalendarClient, svc: Ser
         cands = [local(cfg, x) for x in calendar.find_free_slots(max(midnight, local(cfg, now)), dur, 3)]
         slots = [x for x in cands if x.date() == s.date() and x > now
                  and in_hours(cfg, x, x + timedelta(minutes=dur))][:3]
-    except Exception:
+    except Exception as e:
+        if isinstance(e, ActionBlocked) and calendar_hold(e.reason):
+            raise  # calendar off: no customer email with unchecked times; the caller turns this into an owner ask
         rng = cfg.hours.get(_DAYS[s.weekday()], [])
         if not rng:
             return c
@@ -103,7 +107,9 @@ def render_offer_question(cfg: BusinessConfig, calendar: CalendarClient, svc: Se
         n = local(cfg, now)
         cands = [local(cfg, x) for x in calendar.find_free_slots(max(s, n), dur, 3)]
         slots = [x for x in cands if x > n and x != s and in_hours(cfg, x, x + timedelta(minutes=dur))][:3]
-    except Exception:
+    except Exception as e:
+        if isinstance(e, ActionBlocked) and calendar_hold(e.reason):
+            raise
         slots = []
     if not slots:
         return "Sorry, that time is already taken. Which other day or time suits you?", []

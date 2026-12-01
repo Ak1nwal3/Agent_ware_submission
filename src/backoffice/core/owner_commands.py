@@ -13,6 +13,7 @@ from backoffice.contracts.tools import OwnerInbound
 from . import owner_buttons as OB, owner_focus, owner_intent, owner_mail, owner_text as OT
 from . import proactive
 from .approvals import execute_approval, reject_approval
+from .blocked import OWNER_TASK_STALE_TEXT, STALE_TEXT
 from .audit import audit
 from .scheduling import local
 
@@ -271,6 +272,8 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
                     _say(tools, OT.plan_result(int(sent), int(failed), int(rest), why))
                     if r.approval_id:  # recipients not reached yet: new focused task, "continue" sends them
                         owner_mail.show_preview(tools, st.get_approval(r.approval_id))
+                elif r.detail == OWNER_TASK_STALE_TEXT:  # old account: only reject works
+                    _say(tools, OT.stale_refused(aid, r.detail))
                 else:
                     _say(tools, OT.plan_result(0, 0, 0, r.detail))
             return
@@ -288,6 +291,7 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
                     _say(tools, OT.not_done(aid, "I could not save the rejection."))
                     return
                 note = ("They were told that time is not available and asked for another time." if r.outcome == "acted"
+                        else "Nothing was sent to the customer. " + OT.esc(STALE_TEXT, 160) if r.detail == STALE_TEXT
                         else f"I could not email them ({OT.esc(r.detail, 80)}). Please reply to them yourself.")
             else:
                 st.decide_approval(aid, "rejected", now)
@@ -311,6 +315,8 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
         elif r.outcome == "clarified":  # slot taken meanwhile: customer got new times, this approval is closed
             st.decide_approval(aid, "approved", now)
             _say(tools, OT.reoffered(aid, ap.payload.get("sender", ""), "offered them new times" in r.detail))
+        elif r.detail == STALE_TEXT:  # old mailbox: edit and approve both refuse, only reject works
+            _say(tools, OT.stale_refused(aid, r.detail))
         else:  # paused/failed: the approval stays pending, nothing is lost
             _say(tools, OT.not_done(aid, r.detail))
 

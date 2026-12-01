@@ -36,6 +36,10 @@ class GmailClient:
             self._me = self._users.getProfile(userId="me").execute().get("emailAddress", "").lower()
         return self._me
 
+    def account_address(self) -> str:
+        """Lowercased address of the signed-in mailbox (cached per client object)."""
+        return self._my_address()
+
     def list_unread(self, max_results: int = 20) -> list[MailMessage]:
         res = self._users.messages().list(userId="me", q=QUERY, maxResults=max_results).execute()
         out = []

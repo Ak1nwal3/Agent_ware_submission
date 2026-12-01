@@ -10,8 +10,10 @@ from typing import get_args
 from backoffice.contracts.gates import _DISCOUNT, gate
 from backoffice.contracts.llm_steps import Classification, Decision, Extraction, Flag
 from backoffice.contracts.pipeline import InboundItem, Toolbox
+from backoffice.contracts.tools import ActionBlocked
 
 from . import owner_text as OT
+from .blocked import blocked_text, calendar_hold
 from .scheduling import duration_min, in_hours, is_day_only, local, render_time_question
 
 _VALID_FLAGS = set(get_args(Flag))
@@ -166,7 +168,14 @@ def decide(classification: Classification, extraction: Extraction, flags: list[s
     if svc is None:
         return mk("clarify", "clarify", "service missing", clarifying_question="Which service would you like to book?")
     if need_time:
-        q = render_time_question(cfg, tools.calendar, svc, local(cfg, st).replace(hour=0, minute=0, second=0, microsecond=0) if is_day_only(cfg, st) else local(cfg, st), now)
+        try:
+            q = render_time_question(cfg, tools.calendar, svc, local(cfg, st).replace(hour=0, minute=0, second=0, microsecond=0) if is_day_only(cfg, st) else local(cfg, st), now)
+        except ActionBlocked as b:
+            if not calendar_hold(b.reason):
+                raise
+            why = blocked_text(b.reason)  # calendar off: no customer email with unchecked times
+            return mk("ask_owner", "confirm_booking", f"held: {why}",
+                      needs_owner_because=why + " I cannot check free times, so this is yours to decide.")
         return mk("clarify", "clarify", "time missing or outside hours", clarifying_question=q)
     if st is None:
         return mk("clarify", "clarify", "time missing",

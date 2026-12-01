@@ -43,7 +43,9 @@ MailLabel = Literal[
 class ActionBlocked(Exception):
     """Raised by gates.check_send (called by tools/pause_guard.py) before any effect. Core maps
     paused -> ActResult.outcome "paused", rate_limited/no_disclosure -> "failed", and audits it."""
-    def __init__(self, reason: Literal["paused", "rate_limited", "no_disclosure"]):
+    # Known reason codes: "paused", "rate_limited", "no_disclosure", "not_connected",
+    # "service_off:<gmail|calendar|sheets|docs>". Plain str so new codes need no contract change.
+    def __init__(self, reason: str):
         super().__init__(reason)
         self.reason = reason
 

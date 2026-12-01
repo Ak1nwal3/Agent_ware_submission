@@ -235,6 +235,19 @@ class SqliteStore:
     def list_threads(self, status: str | None = None) -> list[Thread]:
         return [t for t in self._all("threads", Thread) if status is None or t.status == status]
 
+    def clear_sheets_refs(self) -> int:
+        """Blank `sheets_row` on every client, quote and document (after a Google account change the
+        old row numbers would overwrite other rows in the new sheet). Returns rows changed."""
+        changed = 0
+        with self._lock:
+            for table, cls in (("clients", Client), ("quotes", Quote), ("documents", Document)):
+                for m in self._all(table, cls):
+                    if getattr(m, "sheets_row", ""):
+                        m.sheets_row = ""
+                        self._update(table, m)
+                        changed += 1
+        return changed
+
     # -- job watermarks (same kv table as the pause flag)
     def get_state(self, key: str) -> str | None:
         return self._kv_get(key)  # None when missing; never raises

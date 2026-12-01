@@ -13,6 +13,7 @@ from backoffice.contracts.pipeline import InboundItem, OutboundAction, Toolbox
 from backoffice.contracts.tools import ActionBlocked, CalendarEvent
 
 from .audit import audit
+from .blocked import blocked_text, calendar_hold, is_pause_like, sheets_hold
 from . import owner_buttons as OB, owner_focus, owner_text as OT
 from .owner_text import safe_text  # noqa: F401  (re-exported)
 from .scheduling import clean_name, local
@@ -99,10 +100,12 @@ def act_booking(ctx: Ctx, svc: Service, slot: tuple[datetime, datetime], subject
         eid = ctx.retry("calendar.create_event", lambda: t.calendar.create_event(ev),
                         {"event": ev.model_dump(mode="json")}, "book the slot")
     except ActionBlocked as b:
-        if b.reason == "paused":
+        if calendar_hold(b.reason):  # calendar switched off / not connected: the caller turns this into an owner ask
+            raise
+        if is_pause_like(b.reason):
             return ActResult(outcome="paused", detail="paused; mail left unread for retry after Resume")
-        ctx.alert(f"Booking for {ctx.who} failed: {b.reason}", "Booking failed")
-        return ActResult(outcome="failed", detail=b.reason)
+        ctx.alert(f"Booking for {ctx.who} failed: {blocked_text(b.reason)}", "Booking failed")
+        return ActResult(outcome="failed", detail=blocked_text(b.reason))
     except Exception as e:
         ctx.alert(f"Booking for {ctx.who} failed: calendar error ({type(e).__name__}). Nothing was sent.", "Booking failed")
         return ActResult(outcome="failed", detail="calendar error")
@@ -110,14 +113,14 @@ def act_booking(ctx: Ctx, svc: Service, slot: tuple[datetime, datetime], subject
     try:
         _send(ctx, subject, body, "confirmation email")
     except Exception as e:
-        paused = isinstance(e, ActionBlocked) and e.reason == "paused"
+        paused = isinstance(e, ActionBlocked) and is_pause_like(e.reason)
         rolled = _rollback(ctx, eid) or _rollback(ctx, eid)  # one retry
         if paused and rolled:
             return ActResult(outcome="paused", detail="paused before send; event rolled back")
         if paused:  # "failed" so poll_once does not reprocess and double-book on Resume
             ctx.alert(f"Paused mid-booking for {ctx.who}: calendar event {eid} could not be cancelled. Please remove it.", "Booking failed")
             return ActResult(outcome="failed", detail="paused; rollback failed")
-        why = e.reason if isinstance(e, ActionBlocked) else "send failed twice"
+        why = blocked_text(e.reason) if isinstance(e, ActionBlocked) else "send failed twice"
         ctx.alert(f"Confirmation to {ctx.who} could not be sent ({why}). "
                   + ("The calendar event was cancelled." if rolled else f"WARNING: calendar event {eid} is still on the calendar."), "Email not sent")
         return ActResult(outcome="failed", detail=why)
@@ -176,6 +179,8 @@ def sync_client_row(ctx: Ctx, client_id: int | None, name: str = "") -> None:
             ctx.retry("sheets.update_cell", lambda col=col, v=v: t.sheets.update_cell("clients", c.sheets_row, col, v),
                       {"tab": "clients", "column": col}, "sync client row")
     except Exception as e:  # tool errors were audited by ctx.call; store errors were not, so audit here (rule 10)
+        if isinstance(e, ActionBlocked) and sheets_hold(e.reason):
+            return  # Sheets switched off on purpose: the tool_blocked audit row is the record, no alert
         try:
             audit(t, ctx.item, "tool_error", "sync_client_row", type(e).__name__, "client row sync; booking stands", ctx.flags)
         except Exception:
@@ -194,10 +199,10 @@ def act_clarify(ctx: Ctx, subject: str, body: str) -> ActResult:
     try:
         _send(ctx, subject, body, "one clarifying question")
     except ActionBlocked as b:
-        if b.reason == "paused":
+        if is_pause_like(b.reason):
             return ActResult(outcome="paused", detail="paused")
-        ctx.alert(f"Question to {ctx.who} blocked: {b.reason}", "Email not sent")
-        return ActResult(outcome="failed", detail=b.reason)
+        ctx.alert(f"Question to {ctx.who} blocked: {blocked_text(b.reason)}", "Email not sent")
+        return ActResult(outcome="failed", detail=blocked_text(b.reason))
     except Exception:
         ctx.alert(f"Question to {ctx.who} could not be sent after one retry.", "Email not sent")
         return ActResult(outcome="failed", detail="send failed twice")
@@ -250,7 +255,7 @@ def act_holding_reply(ctx: Ctx, subject: str, body: str) -> None:
         _send(ctx, subject, body, "holding reply (complaint/refund)")
         ctx.holding_sent, ctx.holding_note = True, "sent"
     except ActionBlocked as b:
-        ctx.holding_note = f"failed: {b.reason}"
+        ctx.holding_note = f"failed: {blocked_text(b.reason)}"
     except Exception:
         ctx.holding_note = "failed: send failed twice"
 
