@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 WEB = Path(__file__).resolve().parent.parent / "src" / "backoffice" / "monitor" / "web"
-WITH_FORM = sorted(str(p.relative_to(WEB)) for p in [*(WEB / "app").glob("*.html"), *(WEB / "onboarding").glob("*.html"),
+WITH_FORM = sorted(p.relative_to(WEB).as_posix() for p in [*(WEB / "app").glob("*.html"), *(WEB / "onboarding").glob("*.html"),
                                                      WEB / "signup.html"])
 WITHOUT_FORM = ["index.html", "signin.html"]
 

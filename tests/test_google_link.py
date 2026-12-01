@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import stat
+import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -435,7 +436,8 @@ def test_12_cancelled_consent_exception_text_not_leaked(w):
     assert_no_secret(w)
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file permissions")
+@pytest.mark.skipif(sys.platform == "win32" or getattr(os, "geteuid", lambda: 1)() == 0,
+                    reason="POSIX file permissions: not enforced on Windows or for root")
 def test_13_token_unremovable_500(w):
     os.chmod(w.tok, stat.S_IRUSR)
     os.chmod(w.tmp, stat.S_IRUSR | stat.S_IXUSR)
