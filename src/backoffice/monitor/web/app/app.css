@@ -1,5 +1,5 @@
 /* App pages (signed-in shell). Loads after styles.css and reuses its tokens, .btn, .badge, .sample, .skip, .vh.
-   Static sample data only. No external fonts or URLs. One mobile breakpoint (640 px). */
+   No external fonts or URLs. One mobile breakpoint (640 px). */
 
 .app-body { background: var(--bg); }
 .app-shell { display: grid; grid-template-columns: 240px minmax(0, 1fr); min-height: 100vh; }
@@ -331,3 +331,26 @@ code { font: 13px/1.5 var(--mono); }
   .job { padding-left: 16px; padding-right: 16px; }
   .subnav a { min-height: 44px; }
 }
+
+/* Live data additions */
+.pad { padding: 16px 20px; }
+.amain strong { display: block; font-weight: 600; }
+.abadge .muted { margin-left: 6px; }
+.detail textarea { width: 100%; box-sizing: border-box; font: inherit; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; }
+.detail .rev { margin-top: 12px; }
+.detail .rev label { display: block; font-weight: 600; margin-bottom: 6px; }
+.days .dy-t { flex: 1; }
+.page[aria-busy="true"] [data-content] { visibility: hidden; }
+
+/* Google card: action row, reconnect note, on/off switches */
+.g-acts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+.g-re { margin-top: 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.sw { flex: none; display: inline-flex; align-items: center; gap: 8px; padding: 4px 10px 4px 4px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface); color: var(--muted); font: inherit; font-size: 13px; cursor: pointer; min-height: 32px; }
+.sw-knob { width: 22px; height: 22px; border-radius: 50%; background: #B8B2A6; transition: background .15s; }
+.sw-on { color: var(--text); }
+.sw-on .sw-knob { background: var(--text); }
+.sw:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+
+.side .signout { margin: 0; }
+.side .signout .btn { width: 100%; justify-content: flex-start; }
+@media (max-width: 640px) { .side .signout .btn { width: auto; } }
