@@ -13,6 +13,7 @@ from backoffice.contracts.tools import ActionBlocked
 
 from . import act as A, owner_text as OT
 from .audit import audit
+from .blocked import blocked_text, calendar_hold, is_pause_like, sheets_hold
 from .scheduling import (choose_slot, is_day_only, local, render_answer_email, render_cancel_email,
                          render_offer_question, render_quote_email, render_reschedule_email, render_time_question,
                          duration_min, in_hours)
@@ -73,10 +74,10 @@ def _send_or_result(ctx: A.Ctx, subject: str, body: str, what: str) -> ActResult
         A._send(ctx, subject, body, what)
         return None
     except ActionBlocked as b:
-        if b.reason == "paused":
+        if is_pause_like(b.reason):
             return ActResult(outcome="paused", detail="paused")
-        ctx.alert(f"{what} to {ctx.who} blocked: {b.reason}", "Email not sent")
-        return ActResult(outcome="failed", detail=b.reason)
+        ctx.alert(f"{what} to {ctx.who} blocked: {blocked_text(b.reason)}", "Email not sent")
+        return ActResult(outcome="failed", detail=blocked_text(b.reason))
     except Exception:
         ctx.alert(f"{what} to {ctx.who} could not be sent after one retry.", "Email not sent")
         return ActResult(outcome="failed", detail="send failed twice")
@@ -88,7 +89,9 @@ def _sheet(ctx: A.Ctx, tab: str, row: list, what: str) -> str | None:
         ref = ctx.retry("sheets.append_row", lambda: ctx.tools.sheets.append_row(tab, row), {"tab": tab, "row": row},
                         f"log {what} to the spreadsheet")
     except Exception as e:
-        why = e.reason if isinstance(e, ActionBlocked) else type(e).__name__
+        if isinstance(e, ActionBlocked) and sheets_hold(e.reason):
+            return None  # Sheets switched off on purpose: the tool_blocked audit row is the record, no owner alert
+        why = blocked_text(e.reason) if isinstance(e, ActionBlocked) else type(e).__name__
         ctx.alert(f"The {what} was handled, but the spreadsheet row failed ({why}). It is saved in my records.",
                   "Spreadsheet row failed")
         return None
@@ -252,10 +255,12 @@ def _cancel(ctx: A.Ctx, cls: Classification, ext: Extraction, d: Decision) -> Ou
         ctx.retry("calendar.cancel_event", lambda: t.calendar.cancel_event(b.calendar_event_id),
                   {"event_id": b.calendar_event_id}, "cancel the booking the sender asked to cancel")
     except ActionBlocked as e:
-        if e.reason == "paused":
+        if calendar_hold(e.reason):
+            raise  # calendar switched off: pipeline turns this into an owner ask, approvals into a retry notice
+        if is_pause_like(e.reason):
             return Out(d, ActResult(outcome="paused", detail=_PAUSED), chk)
-        ctx.alert(f"Cancel for {ctx.who} failed: {e.reason}", "Cancel failed")
-        return Out(d, ActResult(outcome="failed", detail=e.reason), chk)
+        ctx.alert(f"Cancel for {ctx.who} failed: {blocked_text(e.reason)}", "Cancel failed")
+        return Out(d, ActResult(outcome="failed", detail=blocked_text(e.reason)), chk)
     except Exception as e:
         ctx.alert(f"Cancel for {ctx.who} failed: calendar error ({type(e).__name__}). Nothing was sent.", "Cancel failed")
         return Out(d, ActResult(outcome="failed", detail="calendar error"), chk)
@@ -322,10 +327,12 @@ def move_booking(ctx: A.Ctx, b: Booking, svc, slot, subject: str, body: str, cli
         ctx.retry("calendar.move_event", lambda: t.calendar.move_event(b.calendar_event_id, slot[0], slot[1]),
                   {"event_id": b.calendar_event_id, "start": slot[0].isoformat()}, "move the booking")
     except ActionBlocked as e:
-        if e.reason == "paused":
+        if calendar_hold(e.reason):
+            raise  # calendar switched off: nothing was changed, the caller decides
+        if is_pause_like(e.reason):
             return ActResult(outcome="paused", detail=_PAUSED)
-        ctx.alert(f"Reschedule for {ctx.who} failed: {e.reason}", "Reschedule failed")
-        return ActResult(outcome="failed", detail=e.reason)
+        ctx.alert(f"Reschedule for {ctx.who} failed: {blocked_text(e.reason)}", "Reschedule failed")
+        return ActResult(outcome="failed", detail=blocked_text(e.reason))
     except Exception as e:
         ctx.alert(f"Reschedule for {ctx.who} failed: calendar error ({type(e).__name__}). Nothing was sent.", "Reschedule failed")
         return ActResult(outcome="failed", detail="calendar error")

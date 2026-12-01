@@ -15,6 +15,8 @@ from backoffice.contracts.tools import ActionBlocked
 from . import act as A
 from . import owner_focus, owner_text as OT
 from .audit import audit
+from .approvals import is_stale
+from .blocked import OWNER_TASK_STALE_TEXT, blocked_text
 from .safety import inspect_untrusted
 from .selfcheck import self_check
 
@@ -105,6 +107,10 @@ def propose(tools: Toolbox, item: InboundItem, plan: EmailCustomersPlan | None) 
 
 def execute(ap: Approval, tools: Toolbox) -> ActResult:
     """Send the confirmed plan. approval_id of the result = a new pending task for recipients not yet reached."""
+    if is_stale(ap, tools):  # planned under the previous Google account: refuse before any tool call, stays pending
+        audit(tools, _item(tools, ap.id, "owner"), f"owner_approve_refused:{ap.id}:stale", "",
+              "refused: belongs to the previous account", "owner task from the previous Google account; reject it")
+        return ActResult(outcome="failed", detail=OWNER_TASK_STALE_TEXT)
     st, p = tools.store, ap.payload
     recipients = list(p.get("recipients") or [])
     cfg = tools.config  # re-read now: prices come from the live config (rule 2)
@@ -129,7 +135,8 @@ def execute(ap: Approval, tools: Toolbox) -> ActResult:
             A._send(A.Ctx(item, tools), subject, body, "owner-approved customer email")
             sent.append(to)
         except ActionBlocked as b:
-            stop = {"paused": "paused", "rate_limited": "rate limit reached"}.get(b.reason, b.reason)
+            stop = ("paused" if b.reason == "paused" else "rate limit reached" if b.reason == "rate_limited"
+                    else blocked_text(b.reason))
             audit(tools, item, "owner_email_customers:blocked", "gmail.send", b.reason, "send gate")
             break
         except Exception:

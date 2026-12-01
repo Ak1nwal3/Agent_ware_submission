@@ -29,5 +29,10 @@
       "Bash(type .env*)",
       "Bash(Get-Content .env*)"
     ]
-  }
+  },
+  "attribution": {
+    "commit": "",
+    "pr": ""
+  },
+  "includeCoAuthoredBy": false
 }

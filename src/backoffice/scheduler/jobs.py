@@ -226,6 +226,37 @@ def weekly_report(tools, now: datetime) -> list[str]:
 
 
 _JOBS = (appointment_reminders, quote_chasing, reply_chasing, daily_summary, weekly_report)
+_MAIL_JOBS = (appointment_reminders, quote_chasing, reply_chasing)  # these send customer email
+
+
+def _kv(tools, key: str) -> str:
+    try:
+        return tools.store.kv_get(key) or ""
+    except Exception:
+        return ""
+
+
+def _mail_held(tools) -> str:
+    """Why customer-mail jobs must wait ("" = they may run): Gmail switched off or Google not connected."""
+    if _kv(tools, "svc_off:gmail") == "1":
+        return "service_off:gmail"
+    return _kv(tools, "poll_skip")
+
+
+def _note_held(tools, now: datetime, reason: str) -> None:
+    """One `jobs_held` audit row per state change, deduped through kv `jobs_held`."""
+    if _kv(tools, "jobs_held") == reason:
+        return
+    try:
+        tools.store.kv_set("jobs_held", reason)
+        from ..contracts.pipeline import InboundItem
+        from ..core.audit import audit
+        item = InboundItem(id=f"jobs-held:{reason}:{now.isoformat()}", source="scheduler", sender="scheduler",
+                           subject="proactive jobs", received_at=now)
+        audit(tools, item, "jobs_held", "gmail.send", reason,
+              "Gmail is switched off or Google is not connected; reminders and follow-ups wait and run later")
+    except Exception:
+        log.exception("could not note held jobs")
 
 
 def run_due(tools, now: datetime | None = None) -> list[str]:
@@ -240,7 +271,17 @@ def run_due(tools, now: datetime | None = None) -> list[str]:
         log.exception("scheduler has no clock")
         return []
     acted: list[str] = []
+    held = _mail_held(tools)
+    if held:
+        _note_held(tools, now, held)
+    elif _kv(tools, "jobs_held"):
+        try:
+            tools.store.kv_set("jobs_held", "")
+        except Exception:
+            pass
     for job in _JOBS:
+        if held and job in _MAIL_JOBS:
+            continue
         try:
             acted.extend(job(tools, now) or [])
         except Exception:

@@ -163,6 +163,12 @@ CONFIDENCE_THRESHOLD = 0.7
 # Also protected: ai_disclosure + assistant_name (rule 8, AI identity). follow_ups stays editable; max is capped le=2.
 PROTECTED_PATHS = {"trust", "autonomy", "email_rate_limit_per_hour", "demo_mode",
                    "ai_disclosure", "assistant_name"}
+# The only BusinessConfig fields a draft or an undo may touch; everything else comes from yaml/env.
+# timezone and currency stay out on purpose: changing them alters prices and the clock.
+# Single source of truth (moved here from onboarding/apply.py; apply.py and store/config_loader.py import it).
+SETUP_FIELDS = ("services", "hours", "buffer_minutes", "appointment_minutes", "follow_ups",
+                "business_name", "contact", "signature", "reminder_hours_before")
+assert not set(SETUP_FIELDS) & PROTECTED_PATHS  # a setup field can never be a protected path
 
 
 def unresolved(draft: ConfigDraft) -> list[FieldChange]:

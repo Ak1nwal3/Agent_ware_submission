@@ -20,6 +20,7 @@ from backoffice.contracts.tools import ActionBlocked
 from . import act as A
 from . import owner_text as OT
 from .audit import audit
+from .blocked import blocked_text, is_hold, service_of
 from .scheduling import clean_name, local
 from .selfcheck import self_check
 
@@ -183,6 +184,10 @@ def _deliver(tools: Toolbox, item: InboundItem, kind: str, to: str, subject: str
             audit(tools, item, "job_paused", "gmail.send", "paused", "global pause; nothing sent, retried after resume",
                   ctx.flags)
             return ActResult(outcome="paused", detail="paused; nothing sent")
+        if is_hold(b.reason):  # switched off / not connected: wait and retry on a later tick, never drop, no alert
+            audit(tools, item, "job_held", "gmail.send", f"held: {service_of(b.reason)}",
+                  "service switched off or not connected; nothing sent, retried on a later tick", ctx.flags)
+            return ActResult(outcome="paused", detail="held")
         if b.reason == "rate_limited":
             why = "rate limited; nothing sent, retried on a later tick"
             audit(tools, item, f"job_{kind}_failed", "gmail.send", why, "hourly email limit reached", ctx.flags)
@@ -190,7 +195,7 @@ def _deliver(tools: Toolbox, item: InboundItem, kind: str, to: str, subject: str
             return ActResult(outcome="failed", detail=why)
         audit(tools, item, f"job_{kind}_failed", "gmail.send", f"blocked: {b.reason}",
               "send gate refused the message", ctx.flags)
-        ctx.alert(f"{label} blocked by the send gate ({b.reason}). Nothing went to the customer.", f"{label} not sent")
+        ctx.alert(f"{label} blocked by the send gate ({blocked_text(b.reason)}). Nothing went to the customer.", f"{label} not sent")
         _safe(mark_blocked)
         return ActResult(outcome="failed", detail=b.reason)
     except Exception as e:

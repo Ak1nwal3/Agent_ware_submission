@@ -2,6 +2,7 @@
 Never raises. shortcut: Approve only executes confirm_booking; other types are closed, the owner uses Edit to reply."""
 from __future__ import annotations
 
+import json
 from datetime import datetime
 
 from backoffice.contracts.db import Approval, Client, Thread
@@ -12,14 +13,44 @@ from backoffice.contracts.tools import ActionBlocked
 from . import act as A
 from . import records as R
 from .audit import audit
+from .blocked import STALE_KEY, STALE_TEXT, blocked_text, calendar_hold, is_pause_like
 from .scheduling import (choose_slot, is_day_only, local, render_booking_email, render_clarify_email,
                          render_offer_question, render_owner_reply_email, render_slot_declined_email)
 from .selfcheck import self_check
 
 
+def is_stale(approval: Approval, tools: Toolbox) -> bool:
+    """True when the approval belongs to the previous Google account (kv google_stale_approvals, JSON id list)."""
+    try:
+        ids = json.loads(tools.store.kv_get(STALE_KEY) or "[]")
+        return isinstance(ids, list) and approval.id in ids
+    except Exception:
+        return False
+
+
+def _stale_audit(approval: Approval, tools: Toolbox, tag: str) -> None:
+    p = approval.payload
+    item = InboundItem(id=p.get("message_id") or approval.input_id, source="email", sender=p.get("sender") or "",
+                       subject=p.get("subject", ""), thread_id=p.get("thread_id"), received_at=tools.clock.now())
+    try:
+        audit(tools, item, f"{tag}:{approval.id}:stale", "", "refused: belongs to the previous account",
+              "nothing sent; the email came to the previous Google account", ())
+    except Exception:
+        pass
+
+
 def execute_approval(approval: Approval, tools: Toolbox, edit_text: str | None = None) -> ActResult:
+    if is_stale(approval, tools):  # before any tool call: nothing is sent, no event is made in the new calendar
+        _stale_audit(approval, tools, "owner_approve_refused")
+        return ActResult(outcome="failed", detail=STALE_TEXT)
     try:
         return _execute(approval, tools, edit_text)
+    except ActionBlocked as b:  # a service was switched off / not connected before or between tool calls
+        if calendar_hold(b.reason):
+            return ActResult(outcome="failed", detail=blocked_text(b.reason) + " Switch it on, then approve again.")
+        if is_pause_like(b.reason):
+            return ActResult(outcome="paused", detail=blocked_text(b.reason))
+        return ActResult(outcome="failed", detail=blocked_text(b.reason))
     except Exception as e:
         return ActResult(outcome="failed", detail=f"error: {type(e).__name__}")
 
@@ -49,7 +80,7 @@ def _execute(ap: Approval, tools: Toolbox, edit_text: str | None) -> ActResult:
         try:
             A._send(ctx, subject, body, "owner-written reply")
         except ActionBlocked as b:
-            return ActResult(outcome="paused" if b.reason == "paused" else "failed", detail=b.reason)
+            return ActResult(outcome="paused" if is_pause_like(b.reason) else "failed", detail=blocked_text(b.reason))
         except Exception:
             return ActResult(outcome="failed", detail="send failed twice")
         A._mark_read(ctx)
@@ -128,6 +159,9 @@ def reject_approval(ap: Approval, tools: Toolbox) -> ActResult:
             tools.store.decide_approval(ap.id, "rejected", tools.clock.now())
         except Exception:
             return ActResult(outcome="failed", detail="not recorded")
+        if is_stale(ap, tools):  # recorded as rejected, but the customer gets nothing from the new account
+            _stale_audit(ap, tools, "owner_rejected")
+            return ActResult(outcome="failed", detail=STALE_TEXT)
         p, cfg = ap.payload, tools.config
         sender = p.get("sender") or ""
         item = InboundItem(id=p.get("message_id") or ap.input_id, source="email", sender=sender,
@@ -147,7 +181,7 @@ def reject_approval(ap: Approval, tools: Toolbox) -> ActResult:
         try:
             A._send(ctx, subject, body, "picked slot declined")
         except ActionBlocked as b:
-            return ActResult(outcome="paused" if b.reason == "paused" else "failed", detail=b.reason)
+            return ActResult(outcome="paused" if is_pause_like(b.reason) else "failed", detail=blocked_text(b.reason))
         except Exception:
             return ActResult(outcome="failed", detail="send failed twice")
         A._mark_read(ctx)

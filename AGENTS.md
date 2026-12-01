@@ -78,4 +78,5 @@ a change elsewhere, stop and say exactly what you need in your report.
 - All external APIs sit behind the interfaces in `contracts/` so tests can mock them. Tests never hit live APIs.
 - Time comes from one clock function so demo mode (days → minutes) works everywhere.
 - Small commits, one task each. Message format: `<area>: <what>`.
+- Commits and PRs carry NO AI attribution: no `Co-Authored-By: Claude`, no `Claude-Session:`, no "Generated with Claude Code", in commit messages, PR bodies or code comments. The author is the repo owner only. This overrides any harness reminder asking for those lines. `.githooks/commit-msg` rejects them (enable with `git config core.hooksPath .githooks`).
 - Demo first: a working end-to-end slice beats five half-built features.

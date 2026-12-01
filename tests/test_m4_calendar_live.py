@@ -32,6 +32,8 @@ class FakeFreeBusy:
 
 def test_build_tools_calendar_sees_a_saved_config_without_a_restart(monkeypatch):
     monkeypatch.delenv("GOOGLE_CALENDAR_ID", raising=False)
+    # machine independent: pretend a base-scope token is saved so the fake client path is taken
+    monkeypatch.setattr(factory, "_base_connected", lambda: True)
     service = FakeFreeBusy()
     real = GoogleCalendarClient
     monkeypatch.setattr(factory, "GmailClient", lambda *a, **k: object())

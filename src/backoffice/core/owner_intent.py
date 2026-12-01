@@ -11,6 +11,7 @@ from backoffice.contracts.tools import ActionBlocked
 
 from . import owner_mail, owner_text as OT, prompts
 from .audit import audit
+from .blocked import blocked_text
 from .scheduling import local
 
 MIN_CONFIDENCE = 0.5
@@ -130,6 +131,15 @@ def _doc_id(tools: Toolbox, which: str, create: bool = True) -> str | None:
     return did
 
 
+def _err_text(e: Exception) -> str:
+    """Short safe error text. Duck-typed (status/reason) so core never imports tools."""
+    status = getattr(e, "status", None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        reason = OT.esc(str(getattr(e, "reason", "") or ""), 120)
+        return f"HTTP {status}: {reason}" if reason else f"HTTP {status}"
+    return type(e).__name__
+
+
 def _write(tools, which, heading, text) -> str:
     """Append with one retry. Returns "" on success, else a short reason. Never raises."""
     if tools.store.is_paused():
@@ -139,10 +149,15 @@ def _write(tools, which, heading, text) -> str:
             tools.docs.append(_doc_id(tools, which), heading, text)
             return ""
         except ActionBlocked as b:
-            return "I am paused (send resume)." if b.reason == "paused" else b.reason
+            return blocked_text(b.reason)
         except Exception as e:
-            err = type(e).__name__
+            err = _err_text(e)
     return f"Google Docs error ({err}) after one retry."
+
+
+def _fail_text(why: str) -> str:
+    """Docs switched off / not connected reads as a plain 'not saved' line; other failures keep the old text."""
+    return OT.note_not_saved(why) if why.endswith("in Integrations.") or why.endswith("Integrations.") else OT.docs_failed(why)
 
 
 def _stamp(tools) -> str:
@@ -162,7 +177,7 @@ def _add_note(tools, item, intent) -> bool:
         text += f"\nClient: {OT.safe_text(intent.client.strip())[:80]}"
     why = _write(tools, "notes", f"{_stamp(tools)} Note", text)
     audit(tools, item, "owner_note_saved" if not why else "owner_note_failed", "docs.append", why or "saved", "owner note")
-    _say(tools, OT.note_saved() if not why else (OT.docs_failed(why)))
+    _say(tools, OT.note_saved() if not why else _fail_text(why))
     return True
 
 
@@ -173,8 +188,12 @@ def _read_notes(tools, item, intent) -> bool:
     try:
         did = _doc_id(tools, "notes", create=False)
         entries = tools.docs.read_recent(did, 5) if did else []
+    except ActionBlocked as b:
+        audit(tools, item, "owner_notes_read:blocked", "docs.read_recent", b.reason, "owner request")
+        _say(tools, OT.docs_failed(blocked_text(b.reason)))
+        return True
     except Exception as e:
-        audit(tools, item, "owner_notes_read:failed", "docs.read_recent", type(e).__name__, "owner request")
+        audit(tools, item, "owner_notes_read:failed", "docs.read_recent", _err_text(e), "owner request")
         _say(tools, OT.docs_failed("could not read your notes"))
         return True
     audit(tools, item, "owner_notes_read", "docs.read_recent", f"{len(entries)} entries", "owner request")
@@ -206,5 +225,5 @@ def _research(tools, item, intent) -> bool:
     why = _write(tools, "research", f"{_stamp(tools)} {q[:100]}",
                  OT.safe_text(res.answer) + (f"\n\nSources:\n{src}" if src else ""))
     audit(tools, item, "owner_research_saved" if not why else "owner_research_failed", "docs.append", why or "saved", "owner request")
-    _say(tools, OT.research_summary(res.answer) if not why else OT.docs_failed(why))
+    _say(tools, OT.research_summary(res.answer) if not why else _fail_text(why))
     return True

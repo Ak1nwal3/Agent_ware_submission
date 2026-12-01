@@ -9,6 +9,7 @@ import logging
 import os
 
 from ..contracts.pipeline import InboundItem, Toolbox
+from ..contracts.tools import ActionBlocked
 
 log = logging.getLogger("poll")
 
@@ -19,13 +20,55 @@ def _done(rows) -> bool:
     return bool(rows) and (not finals or finals[-1] != "outcome:paused")
 
 
+def _kv_get(tools, key: str) -> str:
+    try:
+        return tools.store.kv_get(key) or ""
+    except Exception:  # a store without kv (minimal test fake) simply has no flag
+        return ""
+
+
+def _kv_set(tools, key: str, value: str) -> None:
+    try:
+        tools.store.kv_set(key, value)
+    except Exception:
+        pass
+
+
+def _audit_once(tools, input_id: str, decision: str, tool: str, result: str, reason: str, input_text: str) -> None:
+    try:
+        from ..core.audit import audit
+        now = tools.clock.now()
+        item = InboundItem(id=f"{input_id}:{now.isoformat()}", source="scheduler", sender="scheduler",
+                           subject=input_text, received_at=now)
+        audit(tools, item, decision, tool, result, reason)
+    except Exception:
+        pass  # a failed audit write must not stop the tick
+
+
+def _note_skip(tools, reason: str) -> None:
+    """Gmail is switched off or Google is not connected: one audit row per state change, never per tick."""
+    if _kv_get(tools, "poll_skip") == reason:
+        return
+    _kv_set(tools, "poll_skip", reason)
+    _audit_once(tools, f"poll-skip:{reason}", "poll_skipped", "gmail.list_unread", reason,
+                "Gmail is switched off or Google is not connected; polling resumes on its own",
+                "mail polling")
+
+
 def poll_once(tools: Toolbox) -> int:
     """Process unread mail through the pipeline. Returns the number of messages processed."""
     from ..core.pipeline import process_input  # lazy: core may still be in progress
     if tools.store.is_paused():
         return 0
     done = 0
-    for m in tools.gmail.list_unread(20):
+    try:
+        msgs = tools.gmail.list_unread(20)
+    except ActionBlocked as b:
+        _note_skip(tools, str(b.reason))
+        return 0
+    if _kv_get(tools, "poll_skip"):
+        _kv_set(tools, "poll_skip", "")
+    for m in msgs:
         try:
             if _done(tools.store.audit_rows(m.id)):  # idempotent
                 continue

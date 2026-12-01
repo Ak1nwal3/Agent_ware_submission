@@ -1,7 +1,9 @@
 """M6 onboarding pages: static pages, routes, safety bans and no change to guarded routes.
 
-Plan: docs/plans/m6-onboarding.md (28 criteria). No network. No live API.
-Manual-only: fit at 390 px, visual fidelity to the PNGs, JS behaviour of the simulated states.
+Plans: docs/plans/m6-onboarding.md (28 criteria), updated by docs/plans/m6-onboarding-live.md: the pages are now
+guarded by a session (Bearer here), fetch( is allowed in onboarding.js only, voice/image are "Coming soon" and the
+sample labels are gone. The new live behaviour is tested in tests/test_onboarding_live.py. No network. No live API.
+Manual-only: fit at 390 px, visual fidelity to the PNGs, JS behaviour in a real browser.
 """
 import re
 from html.parser import HTMLParser
@@ -17,8 +19,6 @@ SLUGS = ["welcome", "profile", "services", "hours", "rules", "telegram", "review
 STEP_PAGES = ["profile", "services", "hours", "rules", "telegram"]
 MODE_PAGES = ["profile", "services", "hours", "rules"]
 BEARER = {"Authorization": f"Bearer {MONITOR_TOKEN}"}
-MODE_STATES = ["manual", "voice-ready", "voice-recording", "voice-recorded", "voice-reading", "voice-failed",
-               "voice-filled", "image-ready", "image-selected", "image-reading", "image-failed", "image-filled"]
 TG_STATES = ["intro", "connect", "waiting", "confirm", "connected", "failed"]
 TG_REASONS = {"expired": "Link expired", "used": "Link already used", "unconfirmed": "Account not confirmed",
               "blocked": "Bot blocked", "unreachable": "Cannot reach Telegram"}
@@ -95,24 +95,25 @@ def _nav_items(src):
     return re.findall(r"<li([^>]*)>(.*?)</li>", m.group(1), re.S)
 
 
-# Criteria 1-3: public HTML pages.
+# Criteria 1-3: HTML pages, now behind the session (m6-onboarding-live criterion 41).
 def test_index_is_welcome_page(client):
-    r = client[1].get("/onboarding")
+    r = client[1].get("/onboarding", headers=BEARER)
     assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
     assert r.text == read("welcome")
 
 
-def test_slug_pages_public(client, slug):
-    r = client[1].get(f"/onboarding/{slug}")
+def test_slug_pages_need_a_session(client, slug):
+    assert client[1].get(f"/onboarding/{slug}").status_code == 401
+    r = client[1].get(f"/onboarding/{slug}", headers=BEARER)
     assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
     assert r.text == read(slug)
 
 
 @pytest.mark.parametrize("path", ["/onboarding", *[f"/onboarding/{s}" for s in SLUGS]])
-def test_public_when_monitor_token_unset(monkeypatch, path):
+def test_503_when_monitor_token_unset(monkeypatch, path):
     tb, *_ = make_twilio_toolbox()
     c = make_app_client(tb, monkeypatch, monitor=None)
-    assert c.get(path).status_code == 200
+    assert c.get(path).status_code == 503
 
 
 # Criterion 4: unknown and traversal slugs.
@@ -120,7 +121,7 @@ def test_public_when_monitor_token_unset(monkeypatch, path):
                                   "/onboarding/../x", "/onboarding/welcome.html", "/onboarding/Welcome",
                                   "/onboarding/..%2f..%2f.env", "/onboarding/%2e%2e%2fapp.py"])
 def test_unknown_and_traversal_404(client, path):
-    r = client[1].get(path, follow_redirects=False)
+    r = client[1].get(path, headers=BEARER, follow_redirects=False)
     assert r.status_code in (404, 307, 308), path
     if r.status_code in (307, 308):
         loc = r.headers.get("location", "")
@@ -150,13 +151,10 @@ def test_missing_script_404(client):
     assert client[1].get("/assets/onboarding/nope.js").status_code == 404
 
 
-# Criterion 7: sample data and Planned tags.
-def test_sample_data_label(slug):
-    assert "Design sample data" in Page(read(slug)).text
-
-
-def test_telegram_planned_tag():
-    assert "Planned" in Page(read("telegram")).text
+# Criterion 7 (changed): the pages work now, so the sample label and the Planned tag are gone (copy row 9).
+def test_no_sample_label_or_planned_tag(slug):
+    text = Page(read(slug)).text
+    assert "Design sample data" not in text and "Planned" not in text
 
 
 # Criterion 8: progress bar.
@@ -206,10 +204,14 @@ def test_welcome_has_no_back_and_review_no_continue():
     assert "Continue" not in Page(read("review")).text
 
 
-def test_review_confirm_link():
-    links = [a for a in Page(read("review")).of("a") if a.get("href") == "/monitor"]
-    assert links
-    assert "Confirm and open the monitor" in Page(read("review")).text
+def test_review_sends_for_approval_and_links_the_monitor_after():
+    p = Page(read("review"))
+    assert "Send for approval on Telegram" in p.text and "Confirm and open the monitor" not in p.text
+    assert "Nothing goes live until you approve it on Telegram." in p.text
+    mon = [a for a in p.of("a") if a.get("href") == "/app/dashboard"]
+    assert mon and all("hidden" in a for a in mon)  # shown only after the owner approved
+    assert [a.get("id") for a in mon] == ["rv-monitor"] and not [a for a in p.of("a") if a.get("href") == "/monitor"]
+    assert any(a.get("href") == "/signup" for a in p.of("a"))  # Connect Google
 
 
 # Criterion 11: review lists answers and Connections with Telegram.
@@ -255,35 +257,25 @@ def test_telegram_sample_link_is_not_href():
     assert not re.search(r"""(?:href|src)\s*=\s*["'][^"']*t\.me""", read("telegram"))
 
 
-# Criterion 13: modes and input state names.
+# Criterion 13/14 (changed, m6-onboarding-live 47): voice and image are "Coming soon" and disabled.
 @pytest.mark.parametrize("slug", MODE_PAGES)
-def test_mode_buttons_and_states(slug):
+def test_mode_buttons_voice_image_disabled(slug):
     src = read(slug)
     p = Page(src)
-    modes = {a.get("data-mode") for a in p.of("button") if a.get("data-mode")}
-    assert modes == {"manual", "voice", "image"}
-    flat = {t for v in _show_values(src) for t in v}
-    flat |= set(re.findall(r'data-default="([^"]*)"', src))
-    assert set(MODE_STATES) <= flat, set(MODE_STATES) - flat
-    assert 'data-default="manual"' in src
+    modes = {a.get("data-mode"): a for a in p.of("button") if a.get("data-mode")}
+    assert set(modes) == {"manual", "voice", "image"}
+    for m in ("voice", "image"):
+        assert "disabled" in modes[m] and modes[m].get("aria-disabled") == "true", m
+    assert 'data-default="manual"' in src and modes["manual"].get("aria-pressed") == "true"
+    assert p.text.count("Coming soon") >= 2
 
 
 @pytest.mark.parametrize("slug", MODE_PAGES)
-def test_non_default_states_hidden_in_html(slug):
-    for val, rest in re.findall(r"<[a-z0-9]+[^>]*?data-show=\"([^\"]*)\"([^>]*)>", read(slug)):
-        if "manual" in tokens(val):
-            continue
-        assert re.search(r"(^|\s)hidden(\s|=|$)", rest), val
-
-
-# Criterion 14: filled tag and failed alert.
-@pytest.mark.parametrize("slug", MODE_PAGES)
-def test_filled_tag_and_failed_alert(slug):
+def test_no_voice_image_panels_banners_or_samples(slug):
     src = read(slug)
-    assert "Filled from a voice note" in Page(src).text
-    assert re.search(r'role="alert"[^>]*data-show="(?:voice|image)-failed"|data-show="(?:voice|image)-failed"[^>]*role="alert"', src)
-    for kind in ("voice", "image"):
-        assert re.search(rf'<[^>]*role="alert"[^>]*data-show="{kind}-failed"|<[^>]*data-show="{kind}-failed"[^>]*role="alert"', src), kind
+    assert not re.search(r'data-show="(?:voice|image)-', src)
+    for gone in ("Filled from", "From image", "Drop a photo", "Playback is not part of this sample", "Saved just now"):
+        assert gone not in Page(src).text, gone
 
 
 # Criterion 15: banned brand words.
@@ -298,7 +290,7 @@ def test_no_whatsapp_or_twilio_in_js():
 
 
 # Criterion 16: banned APIs.
-BANNED_JS = ["fetch(", "XMLHttpRequest", "WebSocket", "sendBeacon", "getUserMedia", "MediaRecorder",
+BANNED_JS = ["XMLHttpRequest", "WebSocket", "sendBeacon", "getUserMedia", "MediaRecorder",
              "localStorage", "sessionStorage", "document.cookie", "indexedDB", "innerHTML", "eval("]
 
 
@@ -308,23 +300,47 @@ def test_banned_apis_absent(word):
         assert word not in text
 
 
+def test_fetch_only_in_the_script_and_only_to_api_or_auth():
+    assert all("fetch(" not in read(s) for s in SLUGS)
+    assert js().count("fetch(") == 1
+    for m in re.findall(r'\bapi\(\s*"[A-Z]+"\s*,\s*("[^"]*"|[^,)]+)', js()):
+        assert m.startswith(('"/api/', '"/auth/')), m
+
+
 def test_js_no_dynamic_html_or_function_constructor():
     code = js()
     for word in ("outerHTML", "insertAdjacentHTML", "document.write", "new Function"):
         assert word not in code
 
 
-# Criterion 17: no forms, file input or cookie.
+LOGOUT_FORM = re.compile(
+    r'<form method="post" action="/auth/logout" class="signout"><button type="submit" class="btn btn-ghost btn-sm">Sign out</button></form>')
+
+
+def strip_logout(src):
+    """Remove the one allowed sign-out form (post to /auth/logout, no JS); any other form stays visible to the checks."""
+    return LOGOUT_FORM.sub("", src, count=1)
+
+
+# Criterion 17 (changed): the form pages hold a script-driven form; it must not submit by itself.
 def test_no_form_action_file_or_post(client):
     for s in SLUGS:
-        src = read(s)
+        src = strip_logout(read(s))
         p = Page(src)
-        assert "<form" not in src.lower()
-        assert not re.search(r"action\s*=", src, re.I)
+        assert "<form" not in src.lower(), s  # original rule kept: a form with JS off would GET field values into the URL
+        assert not re.search(r"(?<![\w-])action\s*=", src, re.I)  # data-action buttons are fine
         assert not any(i.get("type") == "file" for i in p.of("input"))
         assert not re.search(r"""method\s*=\s*["']?post""", src, re.I)
-        r = client[1].get(f"/onboarding/{s}")
+        r = client[1].get(f"/onboarding/{s}", headers=BEARER)
         assert "set-cookie" not in r.headers
+
+
+def test_forms_if_any_never_submit_by_themselves():
+    """Weaker companion of the check above: whatever form exists has no action/method and the script cancels submit."""
+    for s in SLUGS:
+        for form in re.findall(r"<form[^>]*>", strip_logout(read(s)), re.I):
+            assert "novalidate" in form and not re.search(r"action\s*=|method\s*=", form, re.I), (s, form)
+    assert "preventDefault" in js()
 
 
 # Criterion 18: no external resource.
@@ -360,10 +376,10 @@ def test_internal_links_resolve(client):
     links = set()
     for s in SLUGS:
         links |= {a["href"] for a in Page(read(s)).of("a") if (a.get("href") or "").startswith("/")}
-    assert {"/monitor", "/onboarding/profile"} <= links
+    assert {"/app/dashboard", "/onboarding/profile"} <= links and "/monitor" not in links
     for href in sorted(links):
-        code = client[1].get(href).status_code
-        assert code == (401 if href == "/monitor" else 200), (href, code)
+        code = client[1].get(href, headers=BEARER if href.startswith(("/onboarding", "/app", "/signup")) else {}).status_code
+        assert code == 200, (href, code)
 
 
 def test_fragment_links_match_ids(slug):
@@ -375,14 +391,14 @@ def test_fragment_links_match_ids(slug):
             assert h[1:] in ids, h
 
 
-# Criterion 20: placeholders.
-def test_telegram_todo_buttons():
+# Criterion 20 (changed): the Telegram buttons are real; no placeholder attributes remain.
+def test_telegram_buttons_are_wired_not_placeholders():
     src = read("telegram")
+    assert "data-todo" not in src
     for label in ("Open Telegram", "Copy link"):
-        pat = re.compile(r"<(?:button|a)([^>]*)>(?:(?!</button>|</a>).)*?" + re.escape(label), re.S)
-        hits = [m.group(1) for m in pat.finditer(src)]
-        assert hits, label
-        assert all('data-todo="connect-telegram"' in h for h in hits), label
+        assert label in Page(src).text, label
+    m = re.search(r'<a[^>]*id="tg-open"[^>]*>', src)
+    assert m and "href" not in m.group(0)  # href is set at run time after the t.me check
 
 
 # Criterion 21: no secrets.
@@ -518,9 +534,14 @@ def test_js_uses_no_dom_html_sinks():
 
 
 # Criterion 26: existing routes unchanged.
-@pytest.mark.parametrize("path", ["/", "/signin", "/signup"])
+@pytest.mark.parametrize("path", ["/", "/signin"])
 def test_landing_routes_unchanged(client, path):
     assert client[1].get(path).status_code == 200
+
+
+def test_signup_route_needs_sign_in(client):
+    assert client[1].get("/signup").status_code == 401
+    assert client[1].get("/signup", headers=BEARER).status_code == 200
 
 
 @pytest.mark.parametrize("verb,path", [("get", "/monitor"), ("get", "/audit"), ("post", "/pause"), ("post", "/resume")])
@@ -564,6 +585,6 @@ def test_page_get_writes_no_audit_rows(client):
     tb, c = client
     before = len(tb.store.audit_rows())
     for s in SLUGS:
-        assert c.get(f"/onboarding/{s}").status_code == 200
-    assert c.get("/onboarding").status_code == 200
+        assert c.get(f"/onboarding/{s}", headers=BEARER).status_code == 200
+    assert c.get("/onboarding", headers=BEARER).status_code == 200
     assert len(tb.store.audit_rows()) == before

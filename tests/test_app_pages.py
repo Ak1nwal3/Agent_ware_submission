@@ -84,6 +84,15 @@ def served_pages():
 
 @pytest.fixture
 def client(monkeypatch):
+    """Signed-in caller: /app pages and /api/app need a session or the monitor token (m6-app-live)."""
+    tb, send, spy = make_twilio_toolbox()
+    c = make_app_client(tb, monkeypatch)
+    c.headers.update(BEARER)
+    return tb, c
+
+
+@pytest.fixture
+def anon(monkeypatch):
     tb, send, spy = make_twilio_toolbox()
     return tb, make_app_client(tb, monkeypatch)
 
@@ -107,8 +116,13 @@ def test_app_index_is_dashboard(client):
     assert a.titles == b.titles and a.titles[0].strip()
 
 
-def test_slug_pages_public(client, slug):
-    r = client[1].get(f"/app/{slug}")
+def test_slug_pages_need_a_session_then_serve(anon, slug):
+    tb, c = anon
+    url = f"/app/{slug}"
+    r = c.get(url, headers={"Accept": "text/html"}, follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == f"/signin?next={url}"
+    assert c.get(url).status_code == 401
+    r = c.get(url, headers=BEARER)
     assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
     assert r.text == read(slug)
 
@@ -129,10 +143,10 @@ def test_listed_pages_in_app_py_are_served(client):
 
 
 @pytest.mark.parametrize("path", _page_urls())
-def test_public_when_monitor_token_unset(monkeypatch, path):
+def test_pages_503_when_monitor_token_unset(monkeypatch, path):
     tb, *_ = make_twilio_toolbox()
     c = make_app_client(tb, monkeypatch, monitor=None)
-    assert c.get(path).status_code == 200
+    assert c.get(path).status_code == 503
 
 
 # Criterion 5: unknown and traversal paths.
@@ -174,14 +188,22 @@ def test_script_and_css_served(client):
 
 
 # Criterion 8: existing routes unchanged.
-@pytest.mark.parametrize("path", ["/", "/signin", "/signup", "/onboarding"])
+@pytest.mark.parametrize("path", ["/", "/signin", "/signup"])
 def test_public_routes_unchanged(client, path):
     assert client[1].get(path).status_code == 200
 
 
+def test_onboarding_is_guarded_now(anon):
+    """m6-onboarding-live: /onboarding needs a session (browser 303, API caller 401); a Bearer header passes."""
+    c = anon[1]
+    assert c.get("/onboarding").status_code == 401
+    assert c.get("/onboarding", headers={"Accept": "text/html"}, follow_redirects=False).status_code == 303
+    assert c.get("/onboarding", headers=BEARER).status_code == 200
+
+
 @pytest.mark.parametrize("verb,path", [("get", "/monitor"), ("get", "/audit"), ("post", "/pause"), ("post", "/resume")])
-def test_guarded_routes_still_need_token(client, verb, path):
-    tb, c = client
+def test_guarded_routes_still_need_token(anon, verb, path):
+    tb, c = anon
     assert getattr(c, verb)(path).status_code == 401
     assert getattr(c, verb)(path, headers=BEARER).status_code == 200
 
@@ -225,8 +247,10 @@ def test_page_get_writes_nothing(client):
 
 
 # Criterion 10: sample tag; no live claim.
-def test_sample_data_tag(slug):
-    assert "Design sample data" in Page(read(slug)).text
+def test_no_sample_data_tag_or_sample_words(slug):
+    src = read(slug)
+    assert "Design sample data" not in src and "design sample data" not in src.lower()
+    assert 'class="sample"' not in src and "data-todo" not in src
 
 
 def test_no_live_updated_claim(slug):
@@ -266,19 +290,20 @@ def test_pause_pill_and_banner(slug):
     assert "Running" in p.text
     pauses = [a for a in p.of("button") if "data-pause" in a]
     assert pauses and all(a.get("type") == "button" for a in pauses)
-    banner = re.search(r'<div[^>]*data-paused-banner[^>]*>(.*?)</div>', src, re.S)
-    assert banner
     tag = re.search(r'<div[^>]*data-paused-banner[^>]*>', src).group(0)
     assert re.search(r"(^|\s)hidden(\s|=|>|$)", tag)
-    t = banner.group(1)
-    assert "no customer emails" in t and "alerts" in t
+    assert "data-paused-text" in src  # the truthful copy is set from app.js (table 4 #3)
+    assert "The agent is paused. It sends no customer emails and reads no new email. You still get messages on Telegram." in js()
 
 
 # Criterion 14: no /pause or /resume, no monitor link.
 def test_no_pause_resume_strings(slug):
     src = read(slug)
-    for s in ("/pause", "/resume"):
-        assert s not in src and s not in js(), s
+    code = js()
+    # The old /pause and /resume routes are never used by the app pages; the new ones are /api/app/*.
+    for text in (src, code):
+        assert not re.search(r"""["']/(pause|resume)["']""", text)
+    assert '"/api/app/pause"' in code and '"/api/app/resume"' in code
     for a in Page(src).of("a"):
         h = a.get("href") or ""
         assert not h.startswith(("/monitor", "/audit")), h
@@ -286,17 +311,16 @@ def test_no_pause_resume_strings(slug):
 
 # Criterion 15: sidebar approvals count.
 def test_sidebar_approvals_count(slug):
-    m = re.search(r'href="/app/approvals".*?<span data-count>(\d+)</span>', _aside(read(slug)), re.S)
-    assert m and m.group(1) == "2"
-    pending = re.findall(r'data-req="req-\d+"', read("approvals"))
-    assert len(pending) == 2
+    m = re.search(r'href="/app/approvals".*?<span class="cnt"([^>]*)><span data-count>(\d+)</span>', _aside(read(slug)), re.S)
+    assert m and m.group(2) == "0" and "hidden" in m.group(1)  # filled from counts.waiting, hidden at 0
+    assert not re.search(r'data-req="', read("approvals"))
 
 
 # Criterion 16: state containers.
 STATE_TEXT = {
-    "loading": "Loading your agent status...",
-    "error": "Google Sheets needs access again. Quotes wait until you reconnect.",
-    "paused": "The agent is paused",
+    "loading": "Loading...",
+    "error": "Something went wrong loading this page.",
+    "paused": "",  # text is set from app.js (data-paused-text)
     "disconnected": "Telegram is not connected",
     "lost": "This page lost its connection. Showing the last data. Retrying...",
 }
@@ -322,11 +346,12 @@ def test_state_containers_present_hidden_and_worded(slug):
     for name, s in STATE_TEXT.items():
         assert s in text, (slug, name)
     assert "Connect Telegram" in text
-    assert "Reconnect" in text and 'data-todo="reconnect-sheets"' in src
+    assert "data-retry" in src and "data-reconnect" in src  # Retry and Reconnect Google are wired by app.js
     if slug == "approvals":
         assert "Nothing is waiting for you" in text
     else:
-        assert "No activity yet" in text and 'data-todo="open-gmail"' in src
+        assert "No activity yet" in text
+        assert "data-todo" not in src
 
 
 def test_connect_telegram_link_target(slug):
@@ -336,7 +361,8 @@ def test_connect_telegram_link_target(slug):
 
 def test_gmail_banner_on_dashboard():
     src = read("dashboard")
-    assert "Gmail lost access" in src and 'data-todo="reconnect-gmail"' in src
+    assert "Gmail lost access" in src and 'data-banner="gmail"' in src and "data-reconnect" in src
+    assert "Gmail lost access" not in read("activity") and "Gmail lost access" not in read("approvals")
 
 
 def test_alert_and_status_roles(slug):
@@ -347,8 +373,10 @@ def test_alert_and_status_roles(slug):
         assert want in attrs, (name, attrs)
 
 
-def test_main_aria_busy_default_false(slug):
-    assert 'aria-busy="false"' in re.search(r"<main[^>]*>", read(slug)).group(0)
+def test_main_aria_busy_default_loading(slug):
+    # live pages start busy and JS clears it after the first answer
+    assert 'aria-busy="true"' in re.search(r"<main[^>]*>", read(slug)).group(0)
+    assert 'aria-busy", on ? "true" : "false"' in js()
 
 
 def test_no_visible_state_in_served_html(slug):
@@ -358,32 +386,16 @@ def test_no_visible_state_in_served_html(slug):
 
 
 # Criterion 17: JS state handling.
-def test_js_state_array_and_query_use():
+def test_js_does_not_read_query_state():
     code = js()
-    arrays = re.findall(r"\[\s*(\"[a-z]+\"(?:\s*,\s*\"[a-z]+\")+)\s*\]", code)
-    state_arrays = [a for a in arrays if '"loading"' in a]
-    assert len(state_arrays) == 1
-    assert re.findall(r"\"([a-z]+)\"", state_arrays[0]) == STATES
-    assert code.count("URLSearchParams") == 1
-    assert "location.search" in code or "window.location.search" in code
-    assert "location.hash" not in code and "document.URL" not in code and "location.href" not in code
+    assert "URLSearchParams" not in code and "?state=" not in code and "location.search" not in code
+    assert "document.URL" not in code and "location.href" not in code
 
 
-def test_js_query_value_not_written_to_dom():
+def test_js_hash_is_read_only_through_a_digit_regex():
     code = js()
-    m = re.search(r"var\s+(\w+)\s*=\s*new URLSearchParams\([^)]*\)\.get\(\s*\"state\"\s*\)", code)
-    assert m, "state query read not found"
-    var = m.group(1)
-    for sink in ("textContent", "setAttribute", "className", "classList", "dataset", "value", "src", "href"):
-        assert not re.search(rf"{sink}[^;\n]*\b{var}\b|\b{var}\b[^;\n]*\.{sink}\s*=", code), sink
-    # The raw value only goes to one function, which compares it with the fixed array.
-    uses = [ln.strip() for ln in code.splitlines() if re.search(rf"\b{var}\b", ln)]
-    assert len(uses) == 2 and uses[1] == f"applyState({var});", uses
-    fn = re.search(r"function applyState\((\w+)\)\s*\{(.*?)\n  \}\n", code, re.S)
-    assert fn, "applyState not found"
-    param, body = fn.groups()
-    assert re.search(rf"STATES\.indexOf\(\s*{param}\s*\)", body)
-    assert len(re.findall(rf"\b{param}\b", body)) == 1  # only used inside indexOf
+    assert code.count("location.hash") == 1
+    assert re.search(r"/\^#req-\(\\d\+\)\$/\.exec\(window\.location\.hash", code)
 
 
 # Criterion 18: no save or success claims.
@@ -392,44 +404,40 @@ def test_no_success_state_or_claim_copy(slug):
     code = js()
     assert not re.search(r'data-state="[^"]*success', src)
     for text in (src, code):
-        for s in ("Settings saved", "agent uses them now", "Test message sent", "Could not save", "Live, updated"):
+        for s in ("Settings saved", "agent uses them now", "Could not save", "Live, updated", "Sample only", "Last seen working"):
             assert s not in text, s
-        for m in re.finditer(r"saved", text, re.I):
-            head = text[max(0, m.start() - 20):m.end()].lower()
-            assert head.endswith(("nothing is saved", "nothing is sent or saved")), text[m.start() - 30:m.end() + 10]
 
 
-def test_js_allows_only_plan_strings_for_claims():
+def test_js_has_no_sample_handlers():
     code = js()
-    assert "Sample only: this button does nothing yet." in code
-    assert "Sample only: nothing is sent or saved." in code
+    for s in ("SAMPLE_", "Sample only", "data-todo", "innerHTML"):
+        assert s not in code
 
 
 # Criterion 19: activity content.
 def test_activity_filters_search_rows():
     src = read("activity")
     p = Page(src)
-    chips = [a for a in p.of("button") if "aria-pressed" in a]
-    assert len(chips) >= 2
+    chips = [a for a in p.of("button") if "data-filter" in a]
+    assert [a["data-filter"] for a in chips] == ["all", "acted", "asked", "paused", "failed", "flagged"]
     assert all(a["aria-pressed"] in ("true", "false") for a in chips)
+    assert [a["data-filter"] for a in chips if a["aria-pressed"] == "true"] == ["all"]
     search = [a for a in p.of("input") if a.get("type") == "search"]
     assert len(search) == 1
     labels = {l.get("for") for l in p.of("label")}
     assert search[0].get("aria-label") or search[0].get("id") in labels
-    ids = {a["id"] for _, a in p.tags if a.get("id")}
-    disc = [a for a in p.of("button") if "aria-expanded" in a]
-    assert len(disc) >= 3
-    for a in disc:
-        assert a["aria-expanded"] in ("true", "false") and a.get("aria-controls") in ids, a
-        panel = next(x for _, x in p.tags if x.get("id") == a["aria-controls"])
-        assert has_hidden(panel) == (a["aria-expanded"] == "false"), a
     assert "No matching activity." in p.text
+    assert "data-rows" in src and "data-older" in src
+    exp = [a for a in p.of("a") if "data-export" in a]
+    assert exp and exp[0]["href"] == "/api/app/activity.csv"
+    assert not [a for a in p.of("button") if "aria-expanded" in a]  # rows are built by app.js, none hard-coded
 
 
 def test_activity_rows_show_required_fields():
-    text = Page(read("activity")).text
-    for w in ("Input", "Decision", "Tool", "Result", "Flags"):
-        assert re.search(w, text, re.I), w
+    code = js()
+    for w in ("Input", "Decision", "Tool call", "Result", "Flags"):
+        assert f'row("{w}"' in code, w
+    assert 'setAttribute("aria-expanded"' in code and 'setAttribute("aria-controls"' in code
 
 
 # Criterion 20: approvals content.
@@ -448,29 +456,28 @@ def test_approvals_tabs_and_buttons():
     assert len(panels) == 2
     assert not has_hidden(panels[0]) and has_hidden(panels[1])
     assert "Pending" in p.text and "History" in p.text
-    for label in ("Approve", "Edit reply", "Reject"):
-        assert len(re.findall(rf"<button[^>]*data-decide[^>]*>(?:(?!</button>).)*{label}", src, re.S)) == 2, label
+    code = js()
+    for label in ("Approve", "Edit reply", "Reject", "Send my reply"):
+        assert label in code, label
     assert "Nothing is waiting for you" in p.text
+    assert "20% off" not in src and "With 20%" not in src  # the agent never invents a discount
 
 
-def test_approvals_pending_detail_matches_requests():
+def test_approvals_page_has_no_hard_coded_requests():
     src = read("approvals")
-    reqs = re.findall(r'data-req="(req-\d+)"', src)
-    ids = re.findall(r'<article[^>]*id="(req-\d+)"', src)
-    assert reqs == ids and len(reqs) == 2
-    assert len(re.findall(r'<template id="hist-tpl"', src)) == 1
-    assert "Approved" in src and "Edited" in src and "Rejected" in src
-    assert 'aria-current="true"' in src
+    assert not re.findall(r'<article[^>]*id="req-\d+"', src)
+    assert "data-reqlist" in src and "data-detail" in src and "data-hist" in src
+    assert "What the customer wrote" not in src and "What the customer wrote" not in js()  # the body is not stored
 
 
 def test_js_toast_uses_text_only():
     code = js()
     assert "textContent" in code
-    assert "Sample only: nothing is sent or saved." in code
+    assert "t.textContent = text" in code
 
 
 # Criterion 28: banned APIs.
-BANNED = ["fetch(", "XMLHttpRequest", "WebSocket", "EventSource", "sendBeacon", "getUserMedia", "MediaRecorder",
+BANNED = ["XMLHttpRequest", "WebSocket", "EventSource", "sendBeacon", "getUserMedia", "MediaRecorder",
           "localStorage", "sessionStorage", "document.cookie", "indexedDB", "innerHTML", "outerHTML",
           "insertAdjacentHTML", "document.write", "DOMParser", "createContextualFragment", "eval(", "new Function"]
 
@@ -481,9 +488,36 @@ def test_banned_apis_absent(word):
         assert word not in text
 
 
+def test_fetch_is_used_once_for_api_and_auth_urls_only():
+    code = js()
+    assert len(re.findall(r"(?<![\w.])fetch\(", code)) == 1 and "return fetch(url, opts)" in code
+    urls = re.findall(r"""\bcall\(\s*"(?:GET|POST)"\s*,\s*([^,)]+)""", code)
+    assert urls
+    for u in urls:
+        first = re.match(r"""\s*(?:"([^"]*)"|(\w+)(\()?)""", u)
+        assert first, u
+        lit, fn, paren = first.groups()
+        if lit is not None:
+            assert lit.startswith(("/api/", "/auth/")), u
+        elif paren:
+            assert fn == "activityUrl", u
+        else:  # a variable: only the pause/resume path chosen from two literals
+            assert fn == "path" and 'S.summary.paused ? "/api/app/resume" : "/api/app/pause"' in code, u
+    assert '"/api/app/activity?limit=50&filter="' in code
+
+
+LOGOUT_FORM = re.compile(
+    r'<form method="post" action="/auth/logout" class="signout"><button type="submit" class="btn btn-ghost btn-sm">Sign out</button></form>')
+
+
+def strip_logout(src):
+    """Remove the one allowed sign-out form (post to /auth/logout, no JS); any other form stays visible to the checks."""
+    return LOGOUT_FORM.sub("", src, count=1)
+
+
 # Criterion 29: no forms, inline script, handlers.
 def test_no_forms_inline_script_or_handlers(client, slug):
-    src = read(slug)
+    src = strip_logout(read(slug))
     p = Page(src)
     assert "<form" not in src.lower()
     assert not re.search(r"action\s*=", src, re.I)
@@ -526,25 +560,18 @@ def test_only_allowed_script_iframe_and_css(slug):
 def test_internal_links_allowed_and_resolve(client, slug):
     p = Page(read(slug))
     ids = {a["id"] for _, a in p.tags if a.get("id")}
+    import backoffice.app as appmod
+    live = {f"/app/{s}" for s in appmod.APP_SLUGS} | {f"/app/settings/{s}" for s in appmod.APP_SETTINGS}
     for a in p.of("a"):
         h = a.get("href") or ""
         if h.startswith("#"):
             assert h == "#" or h[1:] in ids, h
         elif h.startswith("/"):
-            assert h.startswith(("/app", "/onboarding/telegram", "/assets/")), h
-    for a in p.of("a"):
-        h = a.get("href") or ""
-        if h.startswith("/app") and h.split("/")[2:3] != ["settings"] and h.rstrip("/").split("/")[-1] in (
-                "dashboard", "activity", "approvals", "integrations", "telegram", "app"):
-            pass
-    # Links to pages that exist now resolve; run B pages are not checked.
-    import backoffice.app as appmod
-    live = {f"/app/{s}" for s in appmod.APP_SLUGS} | {f"/app/settings/{s}" for s in appmod.APP_SETTINGS}
-    live |= {"/onboarding/telegram"}
-    for a in p.of("a"):
-        h = a.get("href") or ""
-        if h in live:
-            assert client[1].get(h).status_code == 200, h
+            assert h.startswith(("/app", "/onboarding/", "/assets/", "/api/app/activity.csv")), h
+            if h in live:
+                assert client[1].get(h).status_code == 200, h
+            if h.startswith("/onboarding"):  # guarded: no credentials means no page
+                assert client[1].get(h).status_code == 200, h
 
 
 def test_aria_controls_match_ids(slug):
@@ -565,8 +592,10 @@ def test_ids_unique(slug):
 
 # Criterion 32: brand words and secrets.
 def test_no_whatsapp_or_twilio(slug):
-    for text in (read(slug), js(), app_css()):
+    # The owner channel label "WhatsApp" is set by app.js from summary.owner_channel; HTML and CSS stay brand-free.
+    for text in (read(slug), app_css()):
         assert not re.search(r"whatsapp|twilio", text, re.I)
+    assert not re.search(r"twilio", js(), re.I)
 
 
 def test_no_secrets(slug):
@@ -676,7 +705,7 @@ def test_css_focus_media_and_motion():
     text = app_css() + base_css()
     assert re.search(r":focus-visible[^{]*\{[^}]*(outline|box-shadow)\s*:", text)
     assert not re.search(r"outline\s*:\s*(none|0)\b", app_css())
-    assert len(re.findall(r"@media\s*\(\s*max-width\s*:\s*640px\s*\)", app_css())) == 1
+    assert len(re.findall(r"@media\s*\(\s*max-width\s*:\s*640px\s*\)", app_css())) <= 2  # second block: the sign-out button width
     m = re.search(r"@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)\s*\{(.*)", app_css(), re.S)
     assert m
     body = m.group(1)

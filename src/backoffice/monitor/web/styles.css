@@ -522,3 +522,18 @@ dl { margin: 0; }
 .status a { color: var(--text); text-decoration: underline; }
 .status.ok { color: #067647; }
 .status.bad { color: #B42318; }
+
+/* onboarding: live pages */
+.conn { grid-template-columns: 1fr; }
+.conn .exp { margin-top: 4px; font: 12px var(--mono); color: var(--muted); display: flex; gap: 6px; align-items: center; }
+.conn .exp .i { width: 12px; height: 12px; }
+.err[data-error-for], .err.row-err, #form-error { margin-top: 6px; }
+.err[data-error-for]:not(:empty), .err.row-err:not(:empty), #form-error:not(:empty) { display: block; }
+.err[data-error-for]:empty, .err.row-err:empty, #form-error:empty { display: none; }
+.mode:disabled, .mode[aria-disabled="true"] { opacity: 0.6; cursor: not-allowed; }
+.mode:disabled:hover { border-color: var(--border); }
+.btn[aria-disabled="true"] { opacity: 0.7; pointer-events: none; }
+.status[hidden], [hidden] { display: none !important; }
+[aria-invalid="true"] { border-color: #B42318; }
+
+.signout { margin: 0 0 0 auto; }

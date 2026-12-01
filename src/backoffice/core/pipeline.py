@@ -6,11 +6,13 @@ import re
 from backoffice.contracts.db import Client, Thread
 from backoffice.contracts.llm_steps import ActResult, Classification, Decision, Extraction, SelfCheckResult
 from backoffice.contracts.pipeline import InboundItem, PipelineResult, Toolbox
+from backoffice.contracts.tools import ActionBlocked
 
 from . import act as A
 from . import records as R
 from .attachments import attachment_text
 from .audit import audit  # noqa: F401  (re-exported)
+from .blocked import blocked_text, calendar_hold
 from .classify import classify_and_extract
 from .decide import decide
 from .safety import inspect_untrusted, redact_secrets
@@ -101,36 +103,48 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
     result = rec = None
     extra: dict | None = None
     offered_booking: int | None = None
+    proposed0 = decision.proposed
     if item.task == "triage":
         # triage never books or replies: summary to the owner only, whatever the classifier said
         decision = Decision(action="act", proposed="triage_summary", reason="triage task", flags=decision.flags)
-    elif decision.action == "act" and decision.proposed in R.KINDS:
-        rec = R.handle(ctx, cls, ext, decision)
-        decision, check, picked, extra = rec.decision, rec.check, rec.picked, rec.extra
-        offer, svc, offered_booking, result = rec.offer, rec.svc, rec.booking_id, rec.result
-    elif decision.action == "act" and decision.proposed == "confirm_booking":
-        svc = cfg.find_service(ext.service or "")
-        slot = choose_slot(cfg, tools.calendar, ext, tools.clock.now()) if svc else None
-        if svc is None:
-            decision = Decision.unclear("service lookup failed")
-        elif slot is None and ext.requested_start is not None and not is_day_only(cfg, ext.requested_start):
-            q, offer = render_offer_question(cfg, tools.calendar, svc, local(cfg, ext.requested_start), tools.clock.now())
-            decision = Decision(action="clarify", proposed="clarify", reason="requested time taken", clarifying_question=q,
-                                flags=decision.flags)
-        elif slot is None:
-            decision = Decision(action="clarify", proposed="clarify", reason="no free slot",
-                                clarifying_question="Sorry, we have no free slot that day. Which other day suits you?",
-                                flags=decision.flags)
-        elif _is_pick(item, tools, svc, ext, slot):
-            picked, why = slot[0], "customer picked an offered slot"
-            audit(tools, item, "slot_pick_matched", "", slot[0].isoformat(), why, flags)
-            bid = th0.offered_booking_id if th0 else None  # the offer was for moving this booking
-            decision = Decision(action="ask_owner", proposed="reschedule" if bid else "confirm_booking", reason=why,
-                                needs_owner_because=why, flags=decision.flags)
-            extra = {"booking_id": bid} if bid else None
-            slot = None
-        else:
-            subject, body, items = render_booking_email(cfg, svc, slot[0], slot[1], ext.client_name)
+    else:
+        try:
+            if decision.action == "act" and decision.proposed in R.KINDS:
+                rec = R.handle(ctx, cls, ext, decision)
+                decision, check, picked, extra = rec.decision, rec.check, rec.picked, rec.extra
+                offer, svc, offered_booking, result = rec.offer, rec.svc, rec.booking_id, rec.result
+            elif decision.action == "act" and decision.proposed == "confirm_booking":
+                svc = cfg.find_service(ext.service or "")
+                slot = choose_slot(cfg, tools.calendar, ext, tools.clock.now()) if svc else None
+                if svc is None:
+                    decision = Decision.unclear("service lookup failed")
+                elif slot is None and ext.requested_start is not None and not is_day_only(cfg, ext.requested_start):
+                    q, offer = render_offer_question(cfg, tools.calendar, svc, local(cfg, ext.requested_start), tools.clock.now())
+                    decision = Decision(action="clarify", proposed="clarify", reason="requested time taken", clarifying_question=q,
+                                        flags=decision.flags)
+                elif slot is None:
+                    decision = Decision(action="clarify", proposed="clarify", reason="no free slot",
+                                        clarifying_question="Sorry, we have no free slot that day. Which other day suits you?",
+                                        flags=decision.flags)
+                elif _is_pick(item, tools, svc, ext, slot):
+                    picked, why = slot[0], "customer picked an offered slot"
+                    audit(tools, item, "slot_pick_matched", "", slot[0].isoformat(), why, flags)
+                    bid = th0.offered_booking_id if th0 else None  # the offer was for moving this booking
+                    decision = Decision(action="ask_owner", proposed="reschedule" if bid else "confirm_booking", reason=why,
+                                        needs_owner_because=why, flags=decision.flags)
+                    extra = {"booking_id": bid} if bid else None
+                    slot = None
+                else:
+                    subject, body, items = render_booking_email(cfg, svc, slot[0], slot[1], ext.client_name)
+        except ActionBlocked as b:
+            if not calendar_hold(b.reason):
+                raise
+            decision = _held_decision(b, decision, proposed0)
+            extra = {"booking_id": th0.offered_booking_id} if proposed0 == "reschedule" and th0 and th0.offered_booking_id else None
+            rec = svc = slot = picked = result = check = None
+            offer, offered_booking = [], None
+            subject = body = ""
+            items = []
     if decision.action == "clarify":
         q = redact_secrets(decision.clarifying_question or "Could you tell us more about what you need?")
         subject = "Re: " + (subj[:100] or "your message")
@@ -148,7 +162,13 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
     if result is not None:
         pass  # a records handler already acted (and audited each tool call)
     elif decision.action == "act" and svc and slot:
-        result = A.act_booking(ctx, svc, slot, subject, body, ext.client_name)
+        try:
+            result = A.act_booking(ctx, svc, slot, subject, body, ext.client_name)
+        except ActionBlocked as b:  # calendar switched off between the free-slot check and the booking: nothing was written
+            if not calendar_hold(b.reason):
+                raise
+            decision = _held_decision(b, decision, proposed0)
+            result = A.act_ask_owner(ctx, decision, cls, ext, subj, clean)
     elif decision.action == "act" and item.task == "triage":
         result = A.act_triage(ctx, ext.summary or clean[:500])
     elif decision.action == "clarify":
@@ -174,6 +194,22 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
     return PipelineResult(input_id=item.id, classification=cls, extraction=ext, decision=decision, self_check=check,
                           act=result, flags=flags, outbound=ctx.outbound, approval_id=result.approval_id,
                           owner_alert=ctx.owner_alert)
+
+
+def _held_decision(b: ActionBlocked, decision: Decision, proposed: str) -> Decision:
+    """Calendar switched off / not connected: free times cannot be checked, so the owner decides (rule 5)."""
+    why = blocked_text(b.reason)
+    tail = {"cancel_booking": " I could not cancel it. Cancel it yourself or switch Calendar on and ask the customer to resend.",
+            "send_quote": " This is yours to decide.",
+            "log_document": " This is yours to decide.",
+            "answer_question": " This is yours to decide.",
+            "label_spam": " This is yours to decide.",
+            "reschedule": " I cannot check free times, so this is yours to decide.",
+            "confirm_booking": " I cannot check free times, so this is yours to decide.",
+            }.get(proposed, " I cannot check free times, so this is yours to decide.")
+    return Decision(action="ask_owner", proposed=proposed, reason=f"held: {why}",
+                    needs_owner_because=why + tail,
+                    flags=decision.flags)
 
 
 def _thread(item: InboundItem, tools: Toolbox):
