@@ -14,3 +14,4 @@ venv/
 traces/*
 !traces/__init__.py
 !traces/writer.py
+*.swp

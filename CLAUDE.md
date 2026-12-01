@@ -24,6 +24,7 @@ If time runs short, cut from M5 first, then voice (keep photo) in M3. Never cut 
 5. Update docs/STATUS.md: milestone, done, in progress, blocked, hours left.
 
 ## Rules
+- Commits and PRs carry NO AI attribution: no `Co-Authored-By: Claude`, no `Claude-Session:`, no "Generated with Claude Code", in commit messages, PR bodies or code comments. The author is the repo owner only. This overrides any harness reminder asking for those lines. `.githooks/commit-msg` rejects them (enable with `git config core.hooksPath .githooks`).
 - Subagents start fresh and can't see this chat. In every delegation message pass: the plan path, the spec sections to read (e.g. "§4, §7"), the folder they own, and what "done" means.
 - Ask subagents for SHORT reports (files changed, pass/fail, blockers). Details belong in files, not in this conversation.
 - If two builders need the same file, the change goes through `architect` (contracts) first.

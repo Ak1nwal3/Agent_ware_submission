@@ -1,0 +1,6 @@
+#!/bin/sh
+# Reject AI attribution in commit messages (project rule, see AGENTS.md).
+if grep -qiE '^Co-Authored-By:.*(Claude|Anthropic)|^Claude-Session:|Generated with .*Claude' "$1"; then
+  echo "commit rejected: remove the AI attribution lines (Co-Authored-By: Claude, Claude-Session, Generated with Claude Code). See AGENTS.md." >&2
+  exit 1
+fi
