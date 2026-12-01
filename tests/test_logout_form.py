@@ -10,9 +10,8 @@ from pathlib import Path
 import pytest
 
 WEB = Path(__file__).resolve().parent.parent / "src" / "backoffice" / "monitor" / "web"
-WITH_FORM = sorted(p.relative_to(WEB).as_posix() for p in [*(WEB / "app").glob("*.html"), *(WEB / "onboarding").glob("*.html"),
-                                                     WEB / "signup.html"])
-WITHOUT_FORM = ["index.html", "signin.html"]
+WITH_FORM = sorted(p.relative_to(WEB).as_posix() for p in [*(WEB / "app").glob("*.html"), *(WEB / "onboarding").glob("*.html")])
+WITHOUT_FORM = ["index.html", "signin.html", "signup.html"]
 
 
 class Forms(HTMLParser):
@@ -44,7 +43,6 @@ class Forms(HTMLParser):
 def test_page_counts():
     assert len([p for p in WITH_FORM if p.startswith("app/")]) == 12
     assert len([p for p in WITH_FORM if p.startswith("onboarding/")]) == 7
-    assert "signup.html" in WITH_FORM
 
 
 @pytest.mark.parametrize("name", WITH_FORM)

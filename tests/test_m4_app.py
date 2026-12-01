@@ -47,6 +47,7 @@ def patched_app(monkeypatch):
 @pytest.mark.parametrize("env,on", [("1", True), ("true", True), ("YES", True), ("0", False), ("", False)])
 def test_build_toolbox_honours_demo_mode_env_and_audits_startup(monkeypatch, env, on):
     appmod = patched_app(monkeypatch)
+    monkeypatch.setattr("dotenv.load_dotenv", lambda *a, **k: False)  # a local .env must not set DEMO_MODE
     if env:
         monkeypatch.setenv("DEMO_MODE", env)
     else:

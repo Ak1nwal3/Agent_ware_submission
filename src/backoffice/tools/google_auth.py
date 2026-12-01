@@ -176,6 +176,8 @@ def connect_in_background() -> dict:
     with _lock:
         if _state["state"] == "running":
             return _snapshot_locked()
+        if _signin["state"] == "pending":
+            return {"state": "error", "message": _MSG_BUSY}
         if is_connected():
             _set_locked("connected", "Google is connected.")
             return _snapshot_locked()
@@ -222,6 +224,8 @@ def reconnect_in_background() -> dict:
     with _lock:
         if _state["state"] == "running":
             return _snapshot_locked()
+        if _signin["state"] == "pending":
+            return {"state": "error", "message": _MSG_BUSY}
         if not _precheck_locked():
             return _snapshot_locked()
         _start_thread_locked(PROMPT_RECONNECT, "reconnect", "Waiting for you to allow access on the Google screen.")
@@ -290,6 +294,8 @@ def change_account_in_background() -> dict:
     with _lock:
         if _state["state"] == "running":
             return _snapshot_locked()
+        if _signin["state"] == "pending":
+            return {"state": "error", "message": _MSG_BUSY}
         if not _precheck_locked():
             return _snapshot_locked()
         _set_locked("running", "Removing the old Google sign-in.")
@@ -308,12 +314,101 @@ def disconnect() -> dict:
     with _lock:
         if _state["state"] == "running":
             return {"state": "running", "revoked": False}
+        if _signin["state"] == "pending":
+            return {"state": "error", "revoked": False, "message": _MSG_BUSY}
     revoked, removed = _revoke_and_delete()
     if not removed:
         return {"state": "error", "revoked": revoked, "message": _MSG_NOT_REMOVED}
     with _lock:
         _set_locked("idle", "")
     return {"state": "disconnected", "revoked": revoked}
+
+
+# --- "Sign in with Google" (owner check by Gmail account email). Fixed messages only. ---
+PROMPT_SIGNIN = "select_account"
+_MSG_WRONG = "This Google account is not the owner of this agent. Sign in with the owner account."
+_MSG_CANCELLED = "Sign-in was cancelled or timed out. Try again."
+_MSG_BUSY = "Another Google flow is running. Finish it and try again."
+_MSG_PENDING = "Waiting for you to choose an account on Google's screen."
+_signin: dict = {"state": "idle", "email": "", "message": ""}
+
+
+def _signin_set(state: str, email: str = "", message: str = "") -> None:
+    with _lock:
+        _signin.update(state=state, email=email, message=message)
+
+
+def signin_status() -> dict:
+    with _lock:
+        return dict(_signin)
+
+
+def signin_reset() -> None:
+    with _lock:
+        _signin.update(state="idle", email="", message="")
+
+
+def _run_signin(owner_email: str | None) -> None:
+    from google_auth_oauthlib.flow import InstalledAppFlow
+    try:
+        try:
+            flow = InstalledAppFlow.from_client_secrets_file(os.getenv("GOOGLE_CREDENTIALS_FILE"), SCOPES)
+            creds = flow.run_local_server(port=0, prompt=PROMPT_SIGNIN, timeout_seconds=_CONNECT_TIMEOUT_SECONDS)
+        except Exception as exc:  # closed/denied consent screen or timeout
+            _log.warning("google signin consent ended: %s", type(exc).__name__)
+            _signin_set("cancelled", message=_MSG_CANCELLED)
+            return
+        if not set(SCOPES) <= set(getattr(creds, "scopes", None) or []):
+            _signin_set("partial", message=_MSG_PARTIAL)
+            return
+        from googleapiclient.discovery import build
+        svc = build("gmail", "v1", credentials=creds, cache_discovery=False)
+        email = str(svc.users().getProfile(userId="me").execute().get("emailAddress") or "").strip().lower()
+        if not email:
+            raise ValueError("no email")
+        if owner_email and email != owner_email.strip().lower():
+            tok = getattr(creds, "refresh_token", None) or getattr(creds, "token", None)
+            if tok:
+                _post_revoke(tok)
+            _signin_set("wrong_account", message=_MSG_WRONG)  # nothing written, old token untouched
+            return
+        token_file = os.getenv("GOOGLE_TOKEN_FILE")
+        os.makedirs(os.path.dirname(token_file) or ".", exist_ok=True)
+        with open(token_file, "w", encoding="utf-8") as f:
+            f.write(creds.to_json())
+        hook = _on_connected
+        if hook is not None:
+            try:
+                hook("signin")
+            except Exception as exc:
+                _log.warning("google signin hook failed: %s", type(exc).__name__)
+        _signin_set("signed_in", email=email, message="Signed in.")
+    except BaseException as exc:
+        _log.warning("google signin failed: %s", type(exc).__name__)
+        _signin_set("error", message=_MSG_FAILED)
+
+
+def signin_in_background(owner_email: str | None) -> dict:
+    with _lock:
+        if _signin["state"] == "pending":
+            return dict(_signin)
+        if _state["state"] == "running":
+            _signin.update(state="error", email="", message=_MSG_BUSY)
+            return dict(_signin)
+        creds_file = os.getenv("GOOGLE_CREDENTIALS_FILE")
+        if not creds_file or not os.path.isfile(creds_file):
+            _signin.update(state="error", email="", message=_MSG_NO_CREDS)
+        elif not os.getenv("GOOGLE_TOKEN_FILE"):
+            _signin.update(state="error", email="", message=_MSG_NO_TOKEN_VAR)
+        else:
+            _signin.update(state="pending", email="", message=_MSG_PENDING)
+            try:
+                threading.Thread(target=_run_signin, args=(owner_email or None,),
+                                 name="google-signin", daemon=True).start()
+            except Exception as exc:
+                _log.warning("google signin thread failed: %s", type(exc).__name__)
+                _signin.update(state="error", message=_MSG_FAILED)
+        return dict(_signin)
 
 
 if __name__ == "__main__":

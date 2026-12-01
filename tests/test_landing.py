@@ -12,7 +12,7 @@ from fakes import MONITOR_TOKEN, WEBHOOK_PATH, make_app_client, make_twilio_tool
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "src" / "backoffice" / "monitor" / "web"
-PAGES = {"/": "index.html", "/signin": "signin.html", "/signup": "signup.html"}
+PAGES = {"/": "index.html", "/signin": "signin.html"}  # /signup is only a redirect stub to /signin
 BEARER = {"Authorization": f"Bearer {MONITOR_TOKEN}"}
 
 
@@ -63,7 +63,7 @@ def page_file(request):
 
 
 # Criteria 1-5: public pages and style sheet.
-PUBLIC = ["/", "/signin"]  # /signup is signed-in only
+PUBLIC = ["/", "/signin"]
 
 
 @pytest.mark.parametrize("path", PUBLIC)
@@ -86,16 +86,13 @@ def test_public_when_monitor_token_unset(monkeypatch, path):
     assert c.get(path).status_code == 200
 
 
-def test_signup_503_when_monitor_token_unset(monkeypatch):
+@pytest.mark.parametrize("mon", [MONITOR_TOKEN, None])
+def test_signup_redirects_to_signin(monkeypatch, mon):
     tb, *_ = make_twilio_toolbox()
-    c = make_app_client(tb, monkeypatch, monitor=None)
-    assert c.get("/signup").status_code == 503
-
-
-def test_signup_html_served_when_signed_in(client):
-    r = client[1].get("/signup", headers=BEARER)
-    assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
-    assert r.text == read("signup.html")
+    c = make_app_client(tb, monkeypatch, monitor=mon)
+    r = c.get("/signup", follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/signin"
+    assert c.get("/signup").status_code == 200  # followed: the sign-in page
 
 
 # Criteria 6-9: existing routes stay guarded.
@@ -160,9 +157,8 @@ def test_internal_links_resolve(client):
         links |= _internal_links(name)
     assert {"/", "/signin", "/signup", "/monitor"} <= links
     for href in sorted(links):
-        want = {401} if href == "/monitor" else {200}
-        h = BEARER if href == "/signup" else {}
-        assert client[1].get(href, headers=h).status_code in want, href
+        want = {401} if href == "/monitor" else {303} if href == "/signup" else {200}
+        assert client[1].get(href, follow_redirects=False).status_code in want, href
 
 
 def test_stylesheet_link_resolves(client):
@@ -181,23 +177,14 @@ def test_fragment_links_match_ids(page_file):
             assert h[1:] in ids, h
 
 
-# Criterion 15 (m6-local-auth): sign-in has the token form, sign-up has the Connect Google form.
-def test_signin_token_form():
+# Criterion 15 (google-signin): sign-in is one Continue with Google button, no form and no password field.
+def test_signin_google_button():
     p = Page(read("signin.html"))
-    forms = p.of("form")
-    assert len(forms) == 1 and forms[0]["action"] == "/auth/login" and forms[0]["method"].lower() == "post"
-    pw = [i for i in p.of("input") if i.get("type") == "password"]
-    assert len(pw) == 1 and pw[0]["name"] == "token"
-    assert any(l.get("for") == pw[0]["id"] for l in p.of("label"))
+    assert not p.of("form") and not p.of("input")
+    assert [b.get("id") for b in p.of("button")] == ["signin-btn"] and "Continue with Google" in read("signin.html")
 
 
-def test_signup_connect_form():
-    p = Page(read("signup.html"))
-    forms = [f for f in p.of("form") if f.get("action") != "/auth/logout"]  # the sign-out form is checked in test_logout_form.py
-    assert len(forms) == 1 and forms[0]["action"] == "/auth/google/connect" and forms[0]["method"].lower() == "post"
-
-
-@pytest.mark.parametrize("name", ["signin.html", "signup.html"])
+@pytest.mark.parametrize("name", ["signin.html"])
 def test_no_google_placeholder_left(name):
     p = Page(read(name))
     assert not any(a.get("data-todo") == "connect-auth" for a in p.of("a"))
@@ -205,7 +192,7 @@ def test_no_google_placeholder_left(name):
 
 
 # Criterion 16 (m6-local-auth): only the two auth pages may have a form action; GET sets no cookie.
-ALLOWED_ACTIONS = {"signin.html": {"/auth/login"}, "signup.html": {"/auth/google/connect"}, "index.html": set()}
+ALLOWED_ACTIONS = {"signin.html": set(), "index.html": set()}
 
 
 def test_no_form_action_and_no_cookie(client):

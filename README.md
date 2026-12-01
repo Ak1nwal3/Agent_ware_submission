@@ -40,13 +40,13 @@ export PYTHONPATH=src:.
 2. Configure the OAuth consent screen. Add the owner's Google account as a test user.
 3. Create an OAuth client ID of type "Desktop app" and download the JSON. Save it as `secrets/credentials.json` (the `secrets/` folder is git-ignored; create it if missing).
 4. In `.env`, set `GOOGLE_CREDENTIALS_FILE=secrets/credentials.json` and `GOOGLE_TOKEN_FILE=secrets/token.json`.
-5. Run the consent script and approve in the browser:
+5. Sign in with Google in step 7 below. Open `http://127.0.0.1:8000/signin` on the computer that runs the agent and press **Continue with Google**. One sign-in links Gmail, Calendar, Sheets and Docs.
 
-```powershell
-python -m backoffice.tools.google_auth
-```
+The first Google account that signs in becomes the owner. After that, only that account can sign in. Another account is refused, and its new token is revoked. Sign-in works only on the agent's computer. Through ngrok the page refuses it.
 
-If the consent screen is in "Testing", Google expires the refresh token after 7 days; run the script again when that happens. Re-run it whenever a new scope is added (Sheets and Docs were added after the first consent).
+Alternative (CLI, partial): `python -m backoffice.tools.google_auth` runs the same Google consent in a browser on this computer and writes the token file. It does not set the owner. The first web sign-in after it claims ownership.
+
+If the consent screen is in "Testing", Google expires the refresh token after 7 days; sign in again when that happens. Sign in again whenever a new scope is added (Sheets and Docs were added after the first consent). On the Integrations page, press Reconnect Google.
 
 ### 3. OpenAI
 
@@ -110,7 +110,11 @@ python -m backoffice.app --loop
 
 This starts the mailbox poll and the proactive jobs on a timer (`TICK_SECONDS`, default 60) and the web app on `http://127.0.0.1:8000`. Use `python -m backoffice.app --once` for a single pass and exit.
 
-Monitor page: open `http://127.0.0.1:8000/monitor`. Set `MONITOR_TOKEN` in `.env` first; without it the page returns 503. The browser asks for a login: any username, the token as the password. The page shows pending approvals, queued owner messages, the recent audit log and a Pause/Resume button.
+Sign-in and the monitor page: open `http://127.0.0.1:8000/signin` on the agent's computer and press **Continue with Google**. There is no password. A browser that is not signed in is sent to `/signin`. Use the Google account that should own the agent; the first account to sign in is the owner. Sign-in is local only: a page opened through ngrok shows "Sign in on the agent's computer."
+
+After sign-in, `/monitor` (and the `/app/*` pages) show pending approvals, queued owner messages, the recent audit log and a Pause/Resume button.
+
+Scripts (optional): set `MONITOR_TOKEN` in `.env` and send it as `Authorization: Bearer <token>` (or Basic, password part) on `/monitor`, `/audit`, `/pause`, `/resume` and `/api/*`. If `MONITOR_TOKEN` is empty, scripts get no access. `/signup` now redirects to `/signin`.
 
 ### 8. Tests
 

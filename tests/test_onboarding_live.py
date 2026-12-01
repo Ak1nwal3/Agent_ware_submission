@@ -93,9 +93,7 @@ class World:
 
     @staticmethod
     def login(c, **kw):
-        r = c.post("/auth/login", data={"token": MONITOR_TOKEN, **kw})
-        assert r.status_code == 303
-        return r
+        c.cookies.set("bo_session", appmod._make_session())
 
     def anon(self, **kw):
         return TestClient(appmod.app, base_url="http://localhost", client=("127.0.0.1", 50000), follow_redirects=False, **kw)
@@ -254,7 +252,7 @@ ROUTES = [("post", "/api/telegram/link"), ("get", "/api/telegram/link/status"),
 
 
 @pytest.mark.parametrize("verb,path", ROUTES)
-def test_03_anon_is_401_unset_is_503_nonlocal_is_403(mk, monkeypatch, verb, path):
+def test_03_anon_is_401_unset_token_bearer_rejected_nonlocal_is_403(mk, monkeypatch, verb, path):
     w = mk(owner_id=None)
     kw = {"json": {"answer": "yes"}} if "confirm" in path else ({"json": {}} if verb == "post" else {})
     r = getattr(w.anon(), verb)(path, **kw)
@@ -267,7 +265,7 @@ def test_03_anon_is_401_unset_is_503_nonlocal_is_403(mk, monkeypatch, verb, path
     assert r.status_code == 403
     assert not w.kv("tg_link") and w.api.calls == []
     monkeypatch.delenv("MONITOR_TOKEN")
-    assert getattr(w.c, verb)(path, **kw).status_code == 503
+    assert getattr(w.anon(), verb)(path, headers=SENT_AUTH, **kw).status_code == 401  # Bearer needs MONITOR_TOKEN
     assert not w.kv("tg_link")
 
 
@@ -710,7 +708,8 @@ def test_24_state_shape_and_auth(w, monkeypatch):
     assert a.status_code == 401 and "www-authenticate" not in a.headers
     assert w.remote().get("/api/onboarding/state", headers=SENT_AUTH).status_code == 200  # forms work through a tunnel
     monkeypatch.delenv("MONITOR_TOKEN")
-    assert w.c.get("/api/onboarding/state").status_code == 503
+    assert w.anon().get("/api/onboarding/state", headers=SENT_AUTH).status_code == 401
+    assert w.c.get("/api/onboarding/state").status_code == 200  # session cookie, no MONITOR_TOKEN needed
 
 
 @pytest.mark.parametrize("section", list(VALID))
@@ -1113,25 +1112,23 @@ def test_41_pages_are_guarded(w, path):
     assert r.status_code == 401
 
 
-def test_41b_unset_token_503_assets_stay_public(w, monkeypatch):
+def test_41b_unset_token_no_503_assets_stay_public(w, monkeypatch):
     assert w.anon().get("/assets/onboarding/onboarding.js").status_code == 200
     monkeypatch.delenv("MONITOR_TOKEN")
     for p in ("/onboarding", "/onboarding/review"):
-        assert w.c.get(p).status_code == 503
+        assert w.c.get(p).status_code == 200  # the session cookie still works
+        r = w.anon().get(p, headers={"Accept": "text/html"})
+        assert r.status_code == 303 and r.headers["location"].startswith("/signin")
     assert w.c.get("/assets/onboarding/onboarding.js").status_code == 200
 
 
-def test_42_login_next_whitelist(w):
+def test_42_signin_page_no_next_reflection_and_no_password_login(w):
     c = w.anon()
-    r = c.post("/auth/login", data={"token": MONITOR_TOKEN, "next": "/onboarding"})
-    assert r.status_code == 303 and r.headers["location"] == "/onboarding"
-    for nxt in ("/onboarding/profile", "//evil.example", "https://evil.example"):
-        assert w.anon().post("/auth/login", data={"token": MONITOR_TOKEN, "next": nxt}).headers["location"] == "/monitor"
-    r = w.anon().post("/auth/login", data={"token": "wrong", "next": "/onboarding"})
-    assert r.headers["location"] == "/signin?next=/onboarding&error=1#error"
-    html = w.anon().get("/signin?next=/onboarding").text
-    assert 'name="next" value="/onboarding"' in html
-    assert 'value="/onboarding/profile"' not in w.anon().get("/signin?next=/onboarding/profile").text
+    assert c.post("/auth/login", data={"token": MONITOR_TOKEN, "next": "/onboarding"}).status_code in (404, 405)
+    html = c.get("/signin?next=/onboarding").text
+    assert "Continue with Google" in html and 'value="/onboarding' not in html
+    r = c.get("/onboarding", headers={"Accept": "text/html"})
+    assert r.status_code == 303 and r.headers["location"] == "/signin?next=/onboarding"
 
 
 def test_44_owner_webhook_path_unchanged_and_twilio_route_closed(w, monkeypatch):

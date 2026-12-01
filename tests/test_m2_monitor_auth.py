@@ -30,18 +30,18 @@ def test_401_without_or_wrong_token_200_with(env, verb, path):
 
 
 @pytest.mark.parametrize("verb,path", ROUTES)
-def test_503_when_token_unset(monkeypatch, verb, path):
+def test_token_unset_rejects_bearer_never_503(monkeypatch, verb, path):
     tb, send, spy = make_twilio_toolbox()
     c = make_app_client(tb, monkeypatch, monitor=None)
-    assert getattr(c, verb)(path, headers=BEARER).status_code == 503
-    assert getattr(c, verb)(path).status_code == 503
+    assert getattr(c, verb)(path, headers=BEARER).status_code == 401
+    assert getattr(c, verb)(path).status_code == 401
     assert not tb.store.is_paused()
 
 
-def test_empty_token_also_503(monkeypatch):
+def test_empty_token_rejects_empty_bearer(monkeypatch):
     tb, *_ = make_twilio_toolbox()
     c = make_app_client(tb, monkeypatch, monitor="")
-    assert c.post("/pause", headers={"Authorization": "Bearer "}).status_code == 503
+    assert c.post("/pause", headers={"Authorization": "Bearer "}).status_code == 401
     assert not tb.store.is_paused()
 
 

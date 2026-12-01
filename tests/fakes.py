@@ -477,3 +477,11 @@ def post_signed(client, form, *, url=PUBLIC_URL + WEBHOOK_PATH, token=AUTH_TOKEN
     elif sig is not None:
         h["X-Twilio-Signature"] = sig
     return client.post(WEBHOOK_PATH, data=form, headers=h)
+
+
+def login_session(client):
+    """Sign a TestClient in as the owner: mint a cookie with the install's session key (sign-in itself is
+    tests/test_google_signin.py). Call after make_app_client so the app uses the test store."""
+    import backoffice.app as appmod
+    client.cookies.set("bo_session", appmod._make_session())
+    return client

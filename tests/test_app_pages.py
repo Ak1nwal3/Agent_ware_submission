@@ -143,10 +143,13 @@ def test_listed_pages_in_app_py_are_served(client):
 
 
 @pytest.mark.parametrize("path", _page_urls())
-def test_pages_503_when_monitor_token_unset(monkeypatch, path):
+def test_pages_token_unset_session_works_never_503(monkeypatch, path):
     tb, *_ = make_twilio_toolbox()
     c = make_app_client(tb, monkeypatch, monitor=None)
-    assert c.get(path).status_code == 503
+    assert c.get(path).status_code == 401
+    assert c.get(path, headers={"Authorization": "Bearer x"}).status_code == 401
+    c.cookies.set("bo_session", __import__("backoffice.app", fromlist=["x"])._make_session())
+    assert c.get(path).status_code == 200
 
 
 # Criterion 5: unknown and traversal paths.

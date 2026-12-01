@@ -20,7 +20,7 @@ Use this section to test the branch `frontend`. The branch is not merged with `m
    - Windows (PowerShell): `py -m venv .venv`, then `.venv\Scripts\pip install -r requirements.txt`
 3. Create the file `.env` from `.env.example`. Enter the values on your computer only. Do not put secret values in any shared file.
    These are the variable names that the code reads:
-   - `MONITOR_TOKEN`: the sign-in token for the web pages.
+   - `MONITOR_TOKEN`: optional. Script access only (Bearer or Basic). It is not a browser sign-in. Leave it empty for normal use.
    - `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_TRANSCRIBE_MODEL`: the language model.
    - `GOOGLE_CREDENTIALS_FILE`, `GOOGLE_TOKEN_FILE`, `GOOGLE_CALENDAR_ID`: Google access.
    - `OWNER_CHANNEL`: `telegram` or `twilio`.
@@ -42,6 +42,7 @@ Use this section to test the branch `frontend`. The branch is not merged with `m
    - The test with two Google accounts for Change email account.
    - The real Telegram bot. It has not run end to end (section 10.2).
    - The reconciliation with `master`. It is deferred.
+   - The manual test of web sign-in. See section 2, last items.
 
 ## 1. Landing and auth pages (M6)
 
@@ -59,15 +60,29 @@ Section 1 ticks mean the code exists, the tests pass (677 passed), and the revie
 - [x] Write the landing tests with no network. Owner: tester. Source: `tests/test_landing.py` (exists; 69 tests). Full suite: 677 passed.
 - [x] Review the landing work. Owner: reviewer. Source: `docs/reviews/m6-landing.md`. BLOCKING closed by copy fixes; NITs open.
 
-## 2. Web auth (not built)
+## 2. Web sign-in with Google
 
-- [ ] Write the architect plan for web auth. Owner: architect. Source: `docs/plans/` (new plan, to be created).
-- [ ] Approve the web auth contracts. Owner: lead (asks the owner). Source: the plan from the item above.
-- [ ] Build the Google OAuth web flow for sign-in and sign-up. Owner: integrations-builder for the OAuth client; runtime-builder for the routes. Source: `src/backoffice/tools/google_auth.py` (today uses `InstalledAppFlow.run_local_server`), `src/backoffice/app.py`.
-- [ ] Replace the `MONITOR_TOKEN` browser prompt with a session. Owner: runtime-builder. Source: `src/backoffice/app.py` (`require_token`).
-- [ ] Allow only the owner account to sign in. Owner: runtime-builder. Source: `src/backoffice/app.py`. Today the sign-in and sign-up routes are public. The pages say "This page is for the business owner." No owner check exists.
-- [ ] Connect the two placeholder Google buttons. Owner: runtime-builder. Source: `src/backoffice/monitor/web/signin.html` (the "Continue with Google" link), `src/backoffice/monitor/web/signup.html` (the "Sign up with Google" link). Both carry `data-todo="connect-auth"` and `href="#"` today, so they do nothing.
-- [ ] Write the auth tests. Owner: tester. Source: `tests/` (file name set in the architect plan).
+Plan: `docs/plans/google-signin.md`. Sign-in runs only on the agent's computer. Ngrok is refused.
+The code is built. The test run for this section is not recorded yet. Tick each box after the lead runs the suite.
+
+- [x] Write the architect plan for web auth. Owner: architect. Source: `docs/plans/google-signin.md`.
+- [ ] Approve the web auth contracts. Owner: lead (asks the owner). Source: `docs/plans/google-signin.md`.
+- [ ] Build the Google sign-in flow. Owner: integrations-builder (consent) and runtime-builder (routes). Source: `src/backoffice/tools/google_auth.py` (`signin_in_background`, `_run_signin`), `src/backoffice/app.py` (`auth_google_signin`, `auth_google_signin_status`). Status: built. Test run pending.
+- [ ] Replace the MONITOR_TOKEN browser prompt with a session. Owner: runtime-builder. Source: `src/backoffice/app.py` (`_authorize`, `require_token`, `_make_session`). Status: built. MONITOR_TOKEN is now optional script access only. Test run pending.
+- [ ] Allow only the owner account to sign in. Owner: runtime-builder. Source: `src/backoffice/app.py` (`auth_google_signin_status`). Status: built. The first account claims ownership. Other accounts are refused and their new token is revoked. Test run pending.
+- [ ] Connect the "Continue with Google" button. Owner: runtime-builder. Source: `src/backoffice/monitor/web/signin.html` (`signin-btn`), `src/backoffice/monitor/web/auth.js`. Status: built. Test run pending.
+- [ ] Change the landing page links from `/signup` to `/signin`. Owner: runtime-builder. Source: `src/backoffice/monitor/web/index.html` (two "Sign up with Google" links). The link goes to a redirect today.
+- [ ] Set `/signup` to a plain redirect page only. Owner: runtime-builder. Source: `src/backoffice/monitor/web/signup.html`, `src/backoffice/app.py` (`signup_page`). Status: built.
+- [ ] Write the auth tests. Owner: tester. Source: `tests/test_google_signin.py`. Status: file exists. Run the full suite and record the count here.
+- [ ] Decide on the CLI owner gap. The CLI `python -m backoffice.tools.google_auth` writes the token but does not set the owner. Owner: lead (asks the owner). Source: `src/backoffice/tools/google_auth.py` (`__main__`). Options: set the owner from the CLI, or document only.
+- [ ] Run the manual test of web sign-in. Owner: lead. Use the steps below.
+  1. Start the agent. Use the browser on the agent's computer.
+  2. Open `http://127.0.0.1:8000/signin`.
+  3. Press "Continue with Google". Choose the owner account.
+  4. Check that the dashboard opens.
+  5. Open `http://127.0.0.1:8000/signup`. Check that it goes to `/signin`.
+  6. Open the ngrok address with `/signin`. Check the text "Sign in on the agent's computer."
+  7. Sign in with a second Google account. Check the text "Use the Google account that owns this agent." Check that the owner does not change.
 
 ## 3. Web onboarding
 
@@ -164,7 +179,7 @@ Open:
 Use one browser on the computer that runs the agent. Run the steps in order.
 
 1. Start the app with `python -m backoffice.app --loop`, with `src` on the Python path. The app serves `http://127.0.0.1:8000`. This exact command is not checked on a fresh machine.
-2. Sign in. Open `/signin`. Enter the `MONITOR_TOKEN` value from `.env`. The browser opens the dashboard.
+2. Sign in. Open `/signin` on this computer. Press "Continue with Google". Choose the owner account. The browser opens the dashboard.
 3. Check the dashboard. Each stat shows a number. The "Last activity" line shows the newest audit row time.
 4. Pause. Click Pause. The top badge shows "Paused" and the paused banner appears. Click Resume. The banner goes away.
 5. Check Activity. Open `/app/activity`. Use each filter chip. Click "Export log" and open the CSV file.
@@ -218,7 +233,7 @@ Open (not done, or not verified):
 1. Create a Desktop OAuth client in Google Cloud. Save the client secret file on the computer that runs the agent.
 2. In `.env`, set `GOOGLE_CREDENTIALS_FILE` to the path of that file. Do not paste the file contents into `.env`.
 3. If the consent screen is in Testing mode, add each Google address as a test user. If you do not, Google shows "Access blocked".
-4. Start the agent. Sign in with the monitor token. Open `/signup` and press Connect Google.
+4. Start the agent. Open `/signin` on this computer and press "Continue with Google". Then open `/app/integrations`.
 5. Change email account opens Google's account chooser on this computer. Use the browser on the computer that runs the agent.
 
 #### 4.3.2 How to test Integrations
@@ -276,7 +291,7 @@ Use one browser on the computer that runs the agent.
 
 Each item below checks a claim in the landing or auth pages. Ticks are for the copy fix or the build, not for the note.
 
-- [ ] Fix or build the web dashboard sign-in claim. Owner: runtime-builder (after section 2). Source: `src/backoffice/monitor/web/index.html` (the dashboard sign-in copy and the "Only the business owner can open the dashboard." line), `signin.html`, `signup.html` (the "This page is for the business owner." line). The `/monitor` page uses `MONITOR_TOKEN`, not Google sign-in. The sign-in routes are public, so the owner check is not built.
+- [ ] Check the dashboard sign-in claim. Owner: lead (after the manual test in section 2). Source: `src/backoffice/monitor/web/index.html` (the dashboard sign-in copy and the "Only the business owner can open the dashboard." line), `signin.html` (the "This page is for the business owner." line). The owner check is built: `src/backoffice/app.py` (`auth_google_signin_status`). The `/monitor` page now uses the Google session. Check the copy still matches. Do not tick until the manual test passes.
 - [ ] Fix or build the "untick any of the three" claim. Owner: lead decides; integrations-builder checks. Source: `signin.html` and `signup.html` (the "untick any of the three" note), `src/backoffice/tools/google_auth.py` (fixed scope lists `BASE_SCOPES`, `DOCS_SCOPE`, `SHEETS_SCOPE`). The code asks for fixed scopes. No per-scope choice exists.
 - [ ] Fix or build the five-step web onboarding. Owner: runtime-builder (with section 3). Source: `index.html` (the "Sign in with Google, then answer five short steps." line and the five step chips). Keep this copy only as "true only after web sign-in and web onboarding ship". Not built.
 - [ ] Mark Sheets invoice and receipt records as partial. Owner: lead. Source: `index.html` (the Sheets records copy), `src/backoffice/core/records.py` (invoice and receipt handler). The code exists. The live Sheets check is not done (`docs/STATUS.md`).
@@ -350,7 +365,7 @@ Judge setup for Telegram (not run end to end by the team):
 3. Start the app.
 4. Expose the app with a tunnel. Note the public URL.
 5. Run `python -m backoffice.channels.telegram set-webhook <public_url>`.
-6. Sign in with the monitor token.
+6. Sign in with "Continue with Google" on this computer.
 7. Open `/onboarding`. Select "Connect Telegram".
 Note: "Skip for now" works with no tunnel.
 Note: the four setup fields (`business_name`, `contact`, `signature`, `reminder_hours_before`) are kept in the SQLite file after the first start. A later YAML edit of these fields needs a new SQLite file.
@@ -359,8 +374,8 @@ Note: the four setup fields (`business_name`, `contact`, `signature`, `reminder_
 
 Owner: runtime-builder. Source: `src/backoffice/app.py` (`require_token`), `src/backoffice/monitor/`.
 
-- [ ] Guard the Telegram link page with `MONITOR_TOKEN`. Use `require_token` on the link page route.
-  - Open. `/onboarding/telegram` uses `require_page_session` (`src/backoffice/app.py`, `onboarding_page()`), not `require_token`. The session is issued after sign-in with `MONITOR_TOKEN`. Owner: lead decides whether this meets the item.
+- [ ] Guard the Telegram link page with the owner session. Use `require_token` on the link page route.
+  - Open. `/onboarding/telegram` uses `require_page_session` (`src/backoffice/app.py`, `onboarding_page()`), not `require_token`. The session is now issued only after "Continue with Google" on this computer (`src/backoffice/app.py`, `auth_google_signin_status`). Owner: lead decides whether this meets the item.
 - [ ] Close an approval in both places. An approval answered on the web also closes on Telegram. An approval answered on Telegram also closes on the web. Source: `src/backoffice/monitor/views.py` (`approval_item()`) and `src/backoffice/store/` (approval state).
   - Partly. The web and Telegram decide the same approval row through `handle_owner_message`. A second decision gets "already decided" (`test_second_decision_is_409_already_decided_without_calling_the_handler`, `test_concurrent_decide_loser_gets_409`). A Telegram decision shown as closed on the web page is not tested.
 

@@ -110,10 +110,13 @@ def test_slug_pages_need_a_session(client, slug):
 
 
 @pytest.mark.parametrize("path", ["/onboarding", *[f"/onboarding/{s}" for s in SLUGS]])
-def test_503_when_monitor_token_unset(monkeypatch, path):
+def test_token_unset_needs_session_never_503(monkeypatch, path):
     tb, *_ = make_twilio_toolbox()
     c = make_app_client(tb, monkeypatch, monitor=None)
-    assert c.get(path).status_code == 503
+    assert c.get(path).status_code == 401
+    assert c.get(path, headers=BEARER).status_code == 401  # Bearer needs MONITOR_TOKEN set
+    c.cookies.set("bo_session", __import__("backoffice.app", fromlist=["x"])._make_session())
+    assert c.get(path).status_code == 200
 
 
 # Criterion 4: unknown and traversal slugs.
@@ -539,9 +542,9 @@ def test_landing_routes_unchanged(client, path):
     assert client[1].get(path).status_code == 200
 
 
-def test_signup_route_needs_sign_in(client):
-    assert client[1].get("/signup").status_code == 401
-    assert client[1].get("/signup", headers=BEARER).status_code == 200
+def test_signup_route_redirects_to_signin(client):
+    r = client[1].get("/signup", follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/signin"
 
 
 @pytest.mark.parametrize("verb,path", [("get", "/monitor"), ("get", "/audit"), ("post", "/pause"), ("post", "/resume")])

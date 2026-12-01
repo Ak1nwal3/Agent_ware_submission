@@ -68,8 +68,11 @@ def calls(monkeypatch):
     return log
 
 
-def login(c, token=MONITOR_TOKEN, **extra):
-    return c.post("/auth/login", data={"token": token, **extra})
+def login(c):
+    """Session minted the way the sign-in route does (random store key); also stored in the client jar."""
+    v = appmod._make_session()
+    c.cookies.set("bo_session", v)
+    return v
 
 
 def cookie_of(r):
@@ -78,28 +81,27 @@ def cookie_of(r):
 
 
 def signed(c):
-    """Return a bo_session cookie value for a signed-in session."""
-    return cookie_of(login(c))
+    """Return a bo_session cookie value for a signed-in session (not left in the jar)."""
+    v = appmod._make_session()
+    return v
 
 
 def hdr_cookie(value):
     return {"Cookie": f"bo_session={value}"}
 
 
-def forge(ts, token=MONITOR_TOKEN):
-    return f"{ts}.{appmod._sig(token, str(ts))}"
+def forge(ts, key=None):
+    return f"{ts}.{appmod._sig(key or appmod._session_key(), str(ts))}"
 
 
-# 1, 2
-def test_login_ok_redirects_and_sets_cookie(c):
-    r = login(c)
-    assert r.status_code == 303 and r.headers["location"] == "/monitor"
-    assert cookie_of(r)
-
-
-def test_cookie_flags(c):
-    sc = login(c).headers["set-cookie"].lower()
-    assert "httponly" in sc and "samesite=strict" in sc and "path=/" in sc and "max-age=43200" in sc
+# 1, 2 (sign-in itself: tests/test_google_signin.py)
+def test_cookie_flags_on_session_cookie(c, monkeypatch):
+    monkeypatch.setattr(google_auth, "signin_in_background", lambda o: {"state": "pending", "message": ""})
+    monkeypatch.setattr(google_auth, "signin_status", lambda: {"state": "signed_in", "email": "o@x.test", "message": ""})
+    monkeypatch.setattr(google_auth, "signin_reset", lambda: None)
+    c.post("/auth/google/signin")
+    sc = c.get("/auth/google/signin/status").headers["set-cookie"].lower()
+    assert "bo_session=" in sc and "httponly" in sc and "samesite=strict" in sc and "path=/" in sc and "max-age=43200" in sc
     assert "secure" not in sc
 
 
@@ -110,25 +112,15 @@ def test_valid_cookie_passes_guarded_routes(c, verb, path):
     assert getattr(c, verb)(path, headers=hdr_cookie(v)).status_code == 200
 
 
-# 4
-def test_wrong_token_redirects_no_cookie_no_echo(c):
-    bad = "wrong-value-ZZZ-987"
-    r = login(c, bad)
-    assert r.status_code == 303 and r.headers["location"] == "/signin?error=1#error"
-    assert "set-cookie" not in r.headers
-    assert bad not in r.text and bad not in str(r.headers)
-
-
-# 5
+# 5: no browser route answers 503 for a missing MONITOR_TOKEN any more
 @pytest.mark.parametrize("val", [None, ""])
-def test_monitor_token_unset_503(tb, monkeypatch, calls, val):
+def test_monitor_token_unset_cookie_works_bearer_rejected(tb, monkeypatch, calls, val):
     c = mk(tb, monkeypatch, monitor=val)
-    h = {**BEARER, "Cookie": f"bo_session={forge(int(time.time()))}"}
-    assert c.post("/auth/login", data={"token": "x"}, headers=h).status_code == 503
-    assert c.post("/auth/google/connect", headers=h).status_code == 503
-    assert c.get("/auth/google/status", headers=h).status_code == 503
-    assert calls == []
-    assert c.get("/monitor", headers=HTML).status_code == 503  # never a redirect
+    assert c.get("/audit", headers=BEARER).status_code == 401
+    assert c.get("/audit", headers={"Authorization": "Bearer "}).status_code == 401
+    assert c.get("/audit", headers=hdr_cookie(signed(c))).status_code == 200
+    assert c.get("/monitor", headers=HTML).status_code == 303  # never 503
+    assert c.get("/signup", headers=HTML).status_code == 303
 
 
 # 6
@@ -165,11 +157,12 @@ def test_cookie_age_boundaries_with_patched_clock(c, monkeypatch):
 
 
 # 7
-def test_cookie_from_old_token_rejected(c, monkeypatch):
-    v = signed(c)
-    assert c.get("/audit", headers=hdr_cookie(v)).status_code == 200
-    monkeypatch.setenv("MONITOR_TOKEN", "a-brand-new-token-value")
-    assert c.get("/audit", headers=hdr_cookie(v)).status_code == 401
+def test_cookie_signed_with_monitor_token_or_other_key_rejected(c, monkeypatch):
+    now = int(time.time())
+    assert c.get("/audit", headers=hdr_cookie(signed(c))).status_code == 200
+    for key in (MONITOR_TOKEN, "a-brand-new-token-value", "0" * 64):
+        assert c.get("/audit", headers=hdr_cookie(forge(now, key))).status_code == 401
+    assert c.get("/monitor", headers={**HTML, **hdr_cookie(forge(now, MONITOR_TOKEN))}).status_code == 303
 
 
 # 8
@@ -190,7 +183,7 @@ XSITE = [{"Origin": "https://evil.example"}, {"Sec-Fetch-Site": "cross-site"}]
 
 
 @pytest.mark.parametrize("h", XSITE)
-@pytest.mark.parametrize("path", ["/auth/login", "/auth/logout", "/auth/google/connect"])
+@pytest.mark.parametrize("path", ["/auth/logout", "/auth/google/connect"])
 def test_cross_site_post_403(c, calls, path, h):
     v = signed(c)
     c.cookies.clear()
@@ -201,8 +194,8 @@ def test_cross_site_post_403(c, calls, path, h):
 
 
 def test_same_origin_post_allowed(c):
-    r = c.post("/auth/login", data={"token": MONITOR_TOKEN}, headers={"Origin": "http://localhost"})
-    assert r.status_code == 303 and cookie_of(r)
+    r = c.post("/auth/logout", headers={"Origin": "http://localhost"})
+    assert r.status_code == 303
 
 
 # 10, 11
@@ -229,21 +222,6 @@ def test_wrong_authorization_with_html_is_401_not_redirect(c):
 @pytest.mark.parametrize("path", ["/pause", "/resume"])
 def test_pause_resume_never_redirect(c, path):
     assert c.post(path, headers=HTML).status_code == 401
-
-
-# 12
-def test_next_signup_allowed(c):
-    assert login(c, next="/signup").headers["location"] == "/signup"
-
-
-def test_next_onboarding_allowed(c):
-    assert login(c, next="/onboarding").headers["location"] == "/onboarding"
-
-
-@pytest.mark.parametrize("nxt", ["https://evil.example", "//evil.example", "/audit", "", "/monitor/../x", "javascript:1",
-                                 "/onboarding/profile", "/onboarding/"])
-def test_next_other_goes_to_monitor(c, nxt):
-    assert login(c, next=nxt).headers["location"] == "/monitor"
 
 
 # 13
@@ -297,7 +275,7 @@ def test_connect_html_redirects_to_signup(c, calls):
 def test_connect_unsigned(c, calls):
     assert c.post("/auth/google/connect", headers=JSON).status_code == 401
     r = c.post("/auth/google/connect", headers=HTML)
-    assert r.status_code == 303 and r.headers["location"] == "/signin?next=/signup"
+    assert r.status_code == 303 and r.headers["location"] == "/signin"
     assert calls == []
 
 
@@ -339,9 +317,9 @@ def test_status_guard(tb, monkeypatch, calls):
     assert r.status_code == 200 and r.json()["state"] == "idle"
 
 
-def test_status_html_unsigned_redirects_to_signin_next(c):
+def test_status_html_unsigned_redirects_to_signin(c):
     r = c.get("/auth/google/status", headers=HTML)
-    assert r.status_code == 303 and r.headers["location"] == "/signin?next=/signup"
+    assert r.status_code == 303 and r.headers["location"] == "/signin"
 
 
 # 22 status states through the HTTP layer with the real helpers
@@ -560,12 +538,11 @@ def test_get_credentials_passes_timeout_to_flow(monkeypatch, g):
 def test_no_secret_in_responses_or_logs(c, calls, caplog, capsys):
     sent = "sent-form-value-QQQ-4242"
     with caplog.at_level(logging.DEBUG):
-        rs = [login(c, sent), login(c, next="/signup")]
-        v = cookie_of(rs[1])
+        v = signed(c)
         h = hdr_cookie(v)
-        rs += [c.post("/auth/logout", headers=h), c.post("/auth/google/connect", headers=h),
-               c.get("/auth/google/status", headers=h), c.get("/signin"), c.get("/signup"), c.get("/monitor", headers=h)]
-        bad = login(c, sent)
+        rs = [c.post("/auth/logout", headers=h), c.post("/auth/google/connect", headers=h),
+              c.get("/auth/google/status", headers=h), c.get("/signin"), c.get("/signup"), c.get("/monitor", headers=h)]
+        bad = c.get("/audit", headers={"Authorization": f"Bearer {sent}"})
     out = capsys.readouterr()
     for r in [*rs, bad]:
         txt = r.text + str(r.headers.items()).replace(r.headers.get("set-cookie", "\0"), "")
@@ -573,10 +550,11 @@ def test_no_secret_in_responses_or_logs(c, calls, caplog, capsys):
     assert sent not in caplog.text + out.out + out.err
     assert MONITOR_TOKEN not in caplog.text + out.out + out.err
     assert v not in caplog.text + out.out + out.err
+    assert appmod._session_key() not in caplog.text + out.out + out.err
 
 
 # 25, 26
-@pytest.mark.parametrize("name", ["signin.html", "signup.html"])
+@pytest.mark.parametrize("name", ["signin.html"])
 def test_auth_pages_structure(name):
     t = (WEB / name).read_text(encoding="utf-8")
     assert len(re.findall(r"<h1[ >]", t)) == 1 and len(re.findall(r"<main[ >]", t)) == 1
@@ -585,7 +563,7 @@ def test_auth_pages_structure(name):
     assert not re.search(r"<script(?![^>]*\bsrc=)[^>]*>", t)  # no inline script body
     assert not re.search(r"\son[a-z]+\s*=", t)
     for src in re.findall(r'<script[^>]*src="([^"]+)"', t):
-        assert src == "/assets/auth.js" and name == "signup.html"
+        assert src == "/assets/auth.js" and name == "signin.html"
     for inp in re.findall(r"<input[^>]*>", t):
         if 'type="hidden"' in inp:
             continue
@@ -593,15 +571,20 @@ def test_auth_pages_structure(name):
         assert f'for="{i}"' in t
 
 
-def test_signup_has_status_area_and_loads_auth_js():
+def test_signin_page_has_google_button_status_and_no_password_field():
+    t = (WEB / "signin.html").read_text(encoding="utf-8")
+    assert "Continue with Google" in t and 'id="status"' in t and 'aria-live="polite"' in t
+    assert "/assets/auth.js" in t and "<form" not in t
+    assert not re.search(r'type="(password|text|email)"', t) and "/auth/login" not in t
+
+
+def test_signup_is_only_a_redirect_stub():
     t = (WEB / "signup.html").read_text(encoding="utf-8")
-    assert 'id="status"' in t and 'aria-live="polite"' in t and "/assets/auth.js" in t
-    assert 'id="connect-form"' in t
+    assert "/signin" in t and "<input" not in t and "<script" not in t
 
 
-def test_other_pages_load_no_script():
-    for n in ("signin.html", "index.html"):
-        assert "<script" not in (WEB / n).read_text(encoding="utf-8")
+def test_index_loads_no_script():
+    assert "<script" not in (WEB / "index.html").read_text(encoding="utf-8")
 
 
 def test_auth_js_clean():
@@ -610,7 +593,7 @@ def test_auth_js_clean():
         assert bad not in t, bad
 
 
-@pytest.mark.parametrize("name", ["signin.html", "signup.html", "auth.js"])
+@pytest.mark.parametrize("name", ["signin.html", "auth.js"])
 def test_no_secret_names_in_assets(name):
     t = (WEB / name).read_text(encoding="utf-8")
     for bad in ("MONITOR_TOKEN", "TWILIO_AUTH_TOKEN", "OPENAI_API_KEY", "sk-"):
@@ -632,7 +615,7 @@ def test_webhooks_unchanged_with_valid_cookie(c, monkeypatch):
 
 
 # 28
-@pytest.mark.parametrize("verb,path", [("get", "/auth/login"), ("get", "/auth/logout"),
+@pytest.mark.parametrize("verb,path", [("get", "/auth/logout"),
                                        ("get", "/auth/google/connect"), ("post", "/auth/google/status")])
 def test_wrong_method_405(c, verb, path):
     assert getattr(c, verb)(path).status_code == 405
@@ -642,65 +625,36 @@ def test_wrong_method_405(c, verb, path):
 def test_auth_routes_match_plan():
     got = {(m, r.path) for r in appmod.app.routes if r.path.startswith("/auth/") for m in getattr(r, "methods", ())
            if m not in ("HEAD", "OPTIONS")}
-    assert got == {("POST", "/auth/login"), ("POST", "/auth/logout"),
-                   ("POST", "/auth/google/connect"), ("GET", "/auth/google/status")}
+    assert ("POST", "/auth/login") not in got  # password sign-in is gone
+    assert got == {("POST", "/auth/logout"), ("POST", "/auth/google/connect"), ("GET", "/auth/google/status"),
+                   ("POST", "/auth/google/signin"), ("GET", "/auth/google/signin/status")}
     paths = [r.path for r in appmod.app.routes]
-    assert paths.index("/auth/login") < max(i for i, p in enumerate(paths) if p == "/assets" or p.startswith("/assets"))
+    assert paths.index("/auth/logout") < max(i for i, p in enumerate(paths) if p == "/assets" or p.startswith("/assets"))
+
+
+def test_auth_login_is_gone(c):
+    assert c.post("/auth/login", data={"token": MONITOR_TOKEN}).status_code in (404, 405)
 
 
 # pause flag does not affect sign-in (edge 13)
-def test_pause_does_not_block_login_logout(tb, c):
+def test_pause_does_not_block_signin_logout(tb, c, monkeypatch):
     tb.store.set_paused(True)
-    assert login(c).status_code == 303
+    monkeypatch.setattr(google_auth, "signin_in_background", lambda o: {"state": "pending", "message": ""})
+    assert c.post("/auth/google/signin").status_code == 202
     assert c.post("/auth/logout").status_code == 303
 
 
-# ---- round 1 (review N1, N6, N8) ----
-@pytest.mark.parametrize("nxt", ["//evil.com", "https://evil.com", "/audit", "", "/monitor"])
-def test_wrong_token_drops_non_whitelisted_next(c, nxt):
-    r = login(c, token="wrong", next=nxt)
-    assert r.status_code == 303 and cookie_of(r) is None
-    loc = r.headers["location"]
-    assert loc == "/signin?error=1#error"
-    assert "evil" not in loc and "audit" not in loc
+def real_signin(c, monkeypatch, email="owner@example.test"):
+    """Sign in through the real routes with google_auth faked; the jar gets the Set-Cookie like a browser."""
+    monkeypatch.setattr(google_auth, "signin_in_background", lambda o: {"state": "pending", "message": ""})
+    monkeypatch.setattr(google_auth, "signin_status", lambda: {"state": "signed_in", "email": email, "message": ""})
+    monkeypatch.setattr(google_auth, "signin_reset", lambda: None)
+    assert c.post("/auth/google/signin").status_code == 202
+    assert c.get("/auth/google/signin/status").json()["state"] == "signed_in"
 
 
-def test_wrong_token_keeps_next_signup(c):
-    r = login(c, token="wrong", next="/signup")
-    assert r.status_code == 303 and cookie_of(r) is None
-    assert r.headers["location"] == "/signin?next=/signup&error=1#error"
-
-
-def test_wrong_token_keeps_next_onboarding(c):
-    r = login(c, token="wrong", next="/onboarding")
-    assert r.status_code == 303 and cookie_of(r) is None
-    assert r.headers["location"] == "/signin?next=/onboarding&error=1#error"
-
-
-def test_signin_fills_hidden_next_for_onboarding(c):
-    assert 'name="next" value="/onboarding"' in c.get("/signin?next=/onboarding").text
-
-
-def test_signin_fills_hidden_next_for_signup(c):
-    html = c.get("/signin?next=/signup").text
-    assert 'name="next" value="/signup"' in html
-
-
-@pytest.mark.parametrize("nxt", ["//evil.com", "https://evil.com", "/audit", '"><script>x</script>'])
-def test_signin_does_not_reflect_other_next(c, nxt):
-    html = c.get("/signin", params={"next": nxt}).text
-    assert 'name="next" value=""' in html
-    assert "evil.com" not in html and "<script>x" not in html and "/audit" not in html
-
-
-def test_signup_sentence_updated_no_required_claim():
-    html = (WEB / "signup.html").read_text(encoding="utf-8")
-    assert "Allow all four: Gmail, Calendar, Sheets and Docs." in html
-    assert "required" not in html.lower()
-
-
-def test_logout_expires_cookie_and_jar_applies_it(c):
-    assert login(c).status_code == 303
+def test_logout_expires_cookie_and_jar_applies_it(c, monkeypatch):
+    real_signin(c, monkeypatch)
     assert c.cookies.get("bo_session")
     m = c.get("/monitor", headers=HTML)  # m6-app-live: a signed-in browser lands on the app dashboard
     assert m.status_code == 303 and m.headers["location"] == "/app/dashboard"
@@ -714,46 +668,28 @@ def test_logout_expires_cookie_and_jar_applies_it(c):
     assert r2.status_code == 303 and r2.headers["location"].startswith("/signin")
     r3 = c.get("/app/dashboard", headers=HTML)  # the cookie is gone: the app page needs a new sign-in
     assert r3.status_code == 303 and r3.headers["location"] == "/signin?next=/app/dashboard"
+    real_signin(c, monkeypatch)  # signing in again works
+    assert c.get("/app/dashboard", headers=HTML).status_code == 200
 
 
-def test_n8_signed_out_status_html_redirects_to_signin_next_signup(c):
-    """N8: documents current behaviour. A signed-out HTML GET of the status route
-    redirects (303) to the sign-in page, which returns to /signup; non-HTML gets 401."""
+def test_n8_signed_out_status_html_redirects_to_signin(c):
     r = c.get("/auth/google/status", headers=HTML)
-    assert r.status_code == 303 and r.headers["location"] == "/signin?next=/signup"
+    assert r.status_code == 303 and r.headers["location"] == "/signin"
     assert c.get("/auth/google/status", headers=JSON).status_code == 401
 
 
-# /signup fix: signed-in page, no browser Basic prompt from the local-session routes.
-def test_signup_unsigned_html_redirects_to_signin(c):
-    r = c.get("/signup", headers=HTML)
-    assert r.status_code == 303 and r.headers["location"] == "/signin?next=/signup"
+def test_signup_redirects_to_signin_for_everyone(c):
+    for h in ({}, HTML, JSON, BEARER, hdr_cookie(signed(c))):
+        r = c.get("/signup", headers=h)
+        assert r.status_code == 303 and r.headers["location"] == "/signin"
 
 
-@pytest.mark.parametrize("h", [{}, JSON])
-def test_signup_unsigned_non_html_plain_401(c, h):
-    r = c.get("/signup", headers=h)
-    assert r.status_code == 401 and "www-authenticate" not in r.headers
+def test_signup_not_in_next_allowed():
+    assert "/signup" not in appmod.NEXT_ALLOWED
 
 
-def test_signup_unsigned_with_bad_authorization_plain_401(c):
-    r = c.get("/signup", headers={**HTML, "Authorization": "Bearer wrong"})
-    assert r.status_code == 401 and "www-authenticate" not in r.headers
-
-
-def test_signup_503_when_token_unset(tb, monkeypatch):
-    assert mk(tb, monkeypatch, monitor=None).get("/signup", headers=HTML).status_code == 503
-
-
-def test_signup_signed_in_200(c):
-    r = c.get("/signup", headers=hdr_cookie(signed(c)))
-    assert r.status_code == 200 and r.text == (WEB / "signup.html").read_text(encoding="utf-8")
-
-
-def test_signup_bearer_and_basic_pass(c):
-    assert c.get("/signup", headers=BEARER).status_code == 200
-    basic = base64.b64encode(f"x:{MONITOR_TOKEN}".encode()).decode()
-    assert c.get("/signup", headers={"Authorization": f"Basic {basic}"}).status_code == 200
+def test_signup_works_with_token_unset(tb, monkeypatch):
+    assert mk(tb, monkeypatch, monitor=None).get("/signup", headers=HTML).status_code == 303
 
 
 @pytest.mark.parametrize("verb,path", [("get", "/auth/google/status"), ("post", "/auth/google/connect")])
@@ -761,7 +697,7 @@ def test_signup_bearer_and_basic_pass(c):
 def test_google_routes_unsigned_plain_401_no_challenge(c, calls, verb, path, h):
     r = getattr(c, verb)(path, headers=h)
     if h is HTML:
-        assert r.status_code == 303 and r.headers["location"] == "/signin?next=/signup"
+        assert r.status_code == 303 and r.headers["location"] == "/signin"
         assert calls == []
         return
     assert r.status_code == 401 and "www-authenticate" not in r.headers
@@ -773,12 +709,3 @@ def test_google_routes_signed_in_unchanged(c, calls):
     assert c.get("/auth/google/status", headers={**JSON, **ck}).status_code == 200
     assert c.post("/auth/google/connect", headers={**JSON, **ck}).status_code == 202
     assert calls == [1]
-
-
-def test_signin_next_signup_lands_on_signup(c):
-    r = c.get("/signup", headers=HTML)
-    nxt = r.headers["location"]
-    assert nxt == "/signin?next=/signup" and 'name="next" value="/signup"' in c.get(nxt).text
-    r = login(c, next="/signup")
-    assert r.status_code == 303 and r.headers["location"] == "/signup"
-    assert c.get("/signup", headers=HTML).status_code == 200  # cookie jar now signed in

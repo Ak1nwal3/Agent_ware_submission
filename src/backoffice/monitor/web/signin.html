@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sign in | Back-Office Agent</title>
-<meta name="description" content="Sign in to Back-Office Agent with your monitor token.">
+<meta name="description" content="Sign in to Back-Office Agent with Google.">
 <link rel="stylesheet" href="/assets/styles.css">
 </head>
 <body>
@@ -17,21 +17,14 @@
 </header>
 <main class="auth-main">
 <div class="card">
-<nav class="tabs" aria-label="Account">
-<a href="/signin" aria-current="page">Sign in</a><a href="/signup" >Connect Google</a>
-</nav>
 <h1>Sign in</h1>
-<p class="intro">Enter the monitor token from your setup file.</p>
-<form method="post" action="/auth/login">
-<input type="hidden" name="next" value="">
-<div class="field"><label for="token">Monitor token</label>
-<div class="in"><input id="token" name="token" type="password" autocomplete="current-password" required></div></div>
-<p id="error" class="err" role="alert">That token did not match. Try again.</p>
-<button class="btn btn-primary btn-block" type="submit"><svg class="i" aria-hidden="true" focusable="false"><use href="#i-login"/></svg>Sign in</button>
-</form>
-<p class="note"><svg class="i" aria-hidden="true" focusable="false"><use href="#i-lock"/></svg><span>The token is set in the .env file on the computer that runs the agent.</span></p>
+<p class="intro">Sign in with the Google account that owns this agent. The first account to sign in becomes the owner.</p>
+<button id="signin-btn" class="btn btn-primary btn-block" type="button"><svg class="i" aria-hidden="true" focusable="false"><use href="#i-login"/></svg>Continue with Google</button>
+<p id="status" class="status" role="status" aria-live="polite"></p>
+<p class="note"><svg class="i" aria-hidden="true" focusable="false"><use href="#i-lock"/></svg><span>Sign in on the computer that runs the agent.</span></p>
 <p class="only">Only the business owner can open the dashboard.</p>
 </div>
 </main>
+<script src="/assets/auth.js"></script>
 </body>
 </html>

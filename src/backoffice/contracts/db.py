@@ -154,6 +154,11 @@ class Store(Protocol):
     #   "svc_off:<name>"          "1" = owner switched that Google service off (gmail|calendar|sheets|docs)
     #   "google_account"          email of the currently linked Google account ("" = unlinked)
     #   "google_account_last"     last known linked email, kept after unlink to detect an account change
+    #   "owner_google_email"      lowercase email of the web-app owner (plan google-signin). Set by the FIRST Google
+    #                             sign-in (empty = unclaimed), moved only by a signed-in connect/reconnect/change,
+    #                             kept on disconnect. Only this account may sign in. It is an address, not a secret.
+    #   "session_key"             random 32-byte key (hex) that signs the bo_session cookie; created once on first
+    #                             use. Session-signing secret: never log, audit, return or put in a template (rule 13).
     #   "google_change_notice"    JSON notice for the monitor card after an account change ("" = dismissed)
     #   "google_stale_approvals"  JSON list of approval ids raised under the previous account (Approve refused)
     #   "google_restart_needed"   "1" = a restart is needed for the new Google link to take effect

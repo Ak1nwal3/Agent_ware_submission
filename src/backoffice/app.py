@@ -8,6 +8,7 @@ import hmac
 import html
 import json
 import os
+import secrets
 import threading
 import time
 from datetime import datetime, timezone
@@ -48,27 +49,41 @@ SESSION_MAX_AGE = 43200
 # App pages. File names come from these tuples, never from the request.
 APP_SLUGS = ("dashboard", "activity", "approvals", "integrations", "telegram")
 APP_SETTINGS = ("business", "services", "hours", "automation", "autonomy", "notifications", "telegram")
-NEXT_ALLOWED = (("/monitor", "/signup", "/onboarding", "/app")
+NEXT_ALLOWED = (("/monitor", "/onboarding", "/app")
                 + tuple(f"/app/{s}" for s in APP_SLUGS) + tuple(f"/app/settings/{s}" for s in APP_SETTINGS))
 
 
-def _sig(token: str, ts: str) -> str:
-    return hmac.new(token.encode(), ("session:" + ts).encode(), hashlib.sha256).hexdigest()
+_key_lock = threading.Lock()
 
 
-def _make_session(token: str) -> str:
+def _session_key() -> str:
+    """Random per-install signing key, created once in the store. Never printed or returned."""
+    st = get_store()
+    with _key_lock:
+        key = st.kv_get("session_key")
+        if not key:
+            key = secrets.token_hex(32)
+            st.kv_set("session_key", key)
+    return key
+
+
+def _sig(key: str, ts: str) -> str:
+    return hmac.new(key.encode(), ("session:" + ts).encode(), hashlib.sha256).hexdigest()
+
+
+def _make_session(key: str | None = None) -> str:
     ts = str(int(time.time()))  # wall clock on purpose: demo mode must not shorten a session
-    return f"{ts}.{_sig(token, ts)}"
+    return f"{ts}.{_sig(key or _session_key(), ts)}"
 
 
-def _valid_session(request: Request, token: str) -> bool:
+def _valid_session(request: Request, key: str | None = None) -> bool:
     try:
         raw = request.cookies.get(SESSION_COOKIE, "")
         parts = raw.split(".")
         if len(parts) != 2 or not parts[0].isascii() or not parts[0].isdigit():
             return False
         ts, sig = parts
-        if not hmac.compare_digest(sig.encode(), _sig(token, ts).encode()):
+        if not hmac.compare_digest(sig.encode(), _sig(key or _session_key(), ts).encode()):
             return False
         age = time.time() - int(ts)
         return -60 <= age <= SESSION_MAX_AGE
@@ -83,9 +98,7 @@ def _cross_site(request: Request) -> bool:
 
 
 def _authorize(request: Request, redirect_to: str | None = None, challenge: bool = True) -> None:
-    token = os.environ.get("MONITOR_TOKEN", "")
-    if not token:
-        raise HTTPException(503, "MONITOR_TOKEN not configured")
+    token = os.environ.get("MONITOR_TOKEN", "")  # optional: script access by Bearer/Basic only
     if request.method not in ("GET", "HEAD", "OPTIONS") and _cross_site(request):
         raise HTTPException(403, "cross-site request rejected")
     got = ""
@@ -97,7 +110,7 @@ def _authorize(request: Request, redirect_to: str | None = None, challenge: bool
             got = base64.b64decode(auth[6:]).decode().partition(":")[2]
         except Exception:
             got = ""
-    if hmac.compare_digest(got.encode(), token.encode()) or _valid_session(request, token):
+    if (token and got and hmac.compare_digest(got.encode(), token.encode())) or _valid_session(request):
         return
     if redirect_to and not auth and "text/html" in request.headers.get("accept", ""):
         raise HTTPException(303, "sign in", headers={"Location": redirect_to})
@@ -106,7 +119,7 @@ def _authorize(request: Request, redirect_to: str | None = None, challenge: bool
 
 
 def require_token(request: Request) -> None:
-    """MONITOR_TOKEN via Bearer, Basic (any username) or the signed session cookie; 503 if unset;
+    """Signed session cookie, or MONITOR_TOKEN via Bearer/Basic when it is set (scripts);
     rejects cross-site POSTs. Browsers asking for HTML on /monitor are redirected to /signin."""
     _authorize(request, "/signin" if request.url.path == "/monitor" and request.method == "GET" else None)
 
@@ -122,17 +135,11 @@ def _is_local_request(request: Request) -> bool:
 
 
 def require_local_session(request: Request) -> None:
-    if not os.environ.get("MONITOR_TOKEN", ""):
-        raise HTTPException(503, "MONITOR_TOKEN not configured")
     if request.method == "POST" and _cross_site(request):
         raise HTTPException(403, "cross-site request rejected")
     if not _is_local_request(request):
         raise HTTPException(403, "local requests only")
-    _authorize(request, "/signin?next=/signup", challenge=False)
-
-
-def require_signup_page_session(request: Request) -> None:
-    _authorize(request, "/signin?next=/signup", challenge=False)
+    _authorize(request, "/signin", challenge=False)
 
 
 MAX_API_BODY = 65536
@@ -204,23 +211,83 @@ def _safe_next(value: object) -> str:
     return value if isinstance(value, str) and value in NEXT_ALLOWED else "/monitor"
 
 
-@app.post("/auth/login", include_in_schema=False)
-async def auth_login(request: Request):
-    token = os.environ.get("MONITOR_TOKEN", "")
-    if not token:
-        raise HTTPException(503, "MONITOR_TOKEN not configured")
-    if _cross_site(request):
+_SIGNIN_COOKIE = "bo_signin"
+_SIGNIN_TTL = 600
+_nonces: dict[str, float] = {}  # nonce -> expiry (wall clock); single use
+_nonce_lock = threading.Lock()
+
+
+def _signin_guard(request: Request) -> None:
+    if request.method == "POST" and _cross_site(request):
         raise HTTPException(403, "cross-site request rejected")
-    form = await request.form()
-    sent = form.get("token", "")
-    if not isinstance(sent, str) or not hmac.compare_digest(sent.encode(), token.encode()):
-        nxt = _safe_next(form.get("next"))
-        back = "/signin?error=1#error" if nxt == "/monitor" else f"/signin?next={nxt}&error=1#error"
-        return RedirectResponse(back, status_code=303)
-    resp = RedirectResponse(_safe_next(form.get("next")), status_code=303)
-    resp.set_cookie(SESSION_COOKIE, _make_session(token), max_age=SESSION_MAX_AGE, path="/",
-                    httponly=True, samesite="strict", secure=request.url.scheme == "https")
+    if not _is_local_request(request):
+        raise HTTPException(403, "local requests only")
+
+
+def _nonce_ok(nonce: str) -> bool:
+    now = time.time()
+    with _nonce_lock:
+        for n in [n for n, exp in _nonces.items() if exp < now]:
+            del _nonces[n]
+        return bool(nonce) and nonce in _nonces
+
+
+def _signin_audit(state: str, reason: str) -> None:
+    try:
+        _audit_web(get_toolbox(), "web_signin", "google.signin", state, reason, subject="sign in")
+    except Exception:
+        pass
+
+
+@app.post("/auth/google/signin", include_in_schema=False)
+def auth_google_signin(request: Request):
+    _signin_guard(request)
+    from .tools import google_auth
+    snap = google_auth.signin_in_background((get_store().kv_get("owner_google_email") or "").strip().lower() or None)
+    nonce = secrets.token_urlsafe(32)
+    with _nonce_lock:
+        _nonces[nonce] = time.time() + _SIGNIN_TTL
+    _signin_audit(str(snap.get("state", "")), "sign-in started from the local page")
+    resp = JSONResponse({"state": snap.get("state", "pending"), "message": snap.get("message", "")}, status_code=202)
+    resp.set_cookie(_SIGNIN_COOKIE, nonce, max_age=_SIGNIN_TTL, path="/", httponly=True, samesite="strict",
+                    secure=request.url.scheme == "https")
     return resp
+
+
+@app.get("/auth/google/signin/status", include_in_schema=False)
+def auth_google_signin_status(request: Request, next: str = ""):
+    _signin_guard(request)
+    nonce = request.cookies.get(_SIGNIN_COOKIE, "")
+    if not _nonce_ok(nonce):
+        raise HTTPException(403, "no sign-in in progress")
+    from .tools import google_auth
+    snap = google_auth.signin_status()
+    state, message = str(snap.get("state", "idle")), str(snap.get("message", ""))
+    out = {"state": state, "message": message}
+    if state == "signed_in":
+        st = get_store()
+        email = str(snap.get("email") or "").strip().lower()
+        owner = (st.kv_get("owner_google_email") or "").strip().lower()
+        if not email:
+            out = {"state": "error", "message": message}
+        elif owner and email != owner:
+            out = {"state": "wrong_account", "message": message}  # double check; google_auth already refuses
+        else:
+            if not owner:
+                st.kv_set("owner_google_email", email)
+            with _nonce_lock:
+                _nonces.pop(nonce, None)
+            resp = JSONResponse({"state": "signed_in", "message": message, "next": _safe_next(next)})
+            resp.set_cookie(SESSION_COOKIE, _make_session(), max_age=SESSION_MAX_AGE, path="/",
+                            httponly=True, samesite="strict", secure=request.url.scheme == "https")
+            resp.delete_cookie(_SIGNIN_COOKIE, path="/")
+            google_auth.signin_reset()
+            _signin_audit("signed_in", "owner signed in with Google" + ("" if owner else " (claimed ownership)"))
+            return resp
+    if state in ("signed_in", "wrong_account", "partial", "cancelled", "error"):
+        google_auth.signin_reset()
+        _signin_audit(out["state"], "sign-in did not complete")
+    return out
 
 
 @app.post("/auth/logout", include_in_schema=False)
@@ -325,8 +392,7 @@ def _demo_badge() -> str:
 
 @app.get("/monitor", response_class=HTMLResponse, dependencies=[Depends(require_token)])
 def monitor(request: Request):
-    token = os.environ.get("MONITOR_TOKEN", "")
-    if (token and _valid_session(request, token) and "authorization" not in request.headers
+    if (_valid_session(request) and "authorization" not in request.headers
             and "text/html" in request.headers.get("accept", "")):
         return RedirectResponse("/app/dashboard", status_code=303)
     st, e = get_store(), html.escape
@@ -375,9 +441,9 @@ def signin_page(next: str = ""):
     return HTMLResponse(body.replace('name="next" value=""', f'name="next" value="{nxt}"'))
 
 
-@app.get("/signup", include_in_schema=False, dependencies=[Depends(require_signup_page_session)])
+@app.get("/signup", include_in_schema=False)
 def signup_page():
-    return _page("signup.html")
+    return RedirectResponse("/signin", status_code=303)
 
 
 # Onboarding pages. GET only, session required. The pages read and write only through /api/*.
@@ -847,6 +913,13 @@ def _google_hook(kind: str) -> None:
             pass
         return
     google_link.on_connected(tools, kind)
+    if kind in ("connect", "reconnect", "change"):  # the owner follows an in-app account move; disconnect keeps it
+        try:
+            new = (tools.store.kv_get("google_account") or "").strip().lower()
+            if new:
+                tools.store.kv_set("owner_google_email", new)
+        except Exception:
+            pass
 
 
 MSG_NOT_REMOVED = "Could not remove the saved Google sign-in. Delete the token file by hand and try again."

@@ -17,7 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from fakes import (NOW, TZ, FakeClock, load_cfg, make_app_client, make_toolbox, make_twilio_toolbox, MONITOR_TOKEN,
+from fakes import (login_session, NOW, TZ, FakeClock, load_cfg, make_app_client, make_toolbox, make_twilio_toolbox, MONITOR_TOKEN,
                    pending_booking_approval, seed_booking, seed_client)
 from fastapi.testclient import TestClient
 
@@ -182,7 +182,7 @@ def test_app_pages_need_a_session_then_serve(monkeypatch):
         r = c.get(url, headers=HTML)
         assert r.status_code == 303 and r.headers["location"] == f"/signin?next={url}", url
         assert c.get(url).status_code == 401, url
-    assert c.post("/auth/login", data={"token": MONITOR_TOKEN}).status_code == 303
+    login_session(c)
     assert c.cookies.get("bo_session")
     for url in PAGE_URLS:
         r = c.get(url, headers=HTML)
@@ -197,22 +197,15 @@ def test_unknown_app_path_redirects_to_dashboard_signin_not_reflected(monkeypatc
     assert BEARER and c.get("/app/evil", headers=BEARER).status_code == 404
 
 
-def test_signin_next_reflection_and_login_redirect(monkeypatch):
-    """Criterion 2."""
+def test_signin_page_has_no_next_reflection_or_password_form(monkeypatch):
+    """Criterion 2 (replaced): `next` is handled by auth.js against an allow-list, never written into the HTML."""
     tb = make_twilio_toolbox()[0]
     c = anon_local(tb, monkeypatch)
-    assert 'name="next" value="/app/dashboard"' in c.get("/signin?next=/app/dashboard").text
-    assert 'name="next" value="/app/settings/hours"' in c.get("/signin?next=/app/settings/hours").text
-    for bad in ("/app/evil", "https://x", "//x", "/app/../audit", "/app/dashboard?x=1"):
-        body = c.get("/signin", params={"next": bad}).text
-        assert 'name="next" value=""' in body and "evil" not in body and "https://x" not in body, bad
-    r = c.post("/auth/login", data={"token": MONITOR_TOKEN, "next": "/app/activity"})
-    assert r.status_code == 303 and r.headers["location"] == "/app/activity"
-    for nxt in (None, "/app/evil", "https://x"):
-        r = c.post("/auth/login", data={"token": MONITOR_TOKEN, **({"next": nxt} if nxt else {})})
-        assert r.headers["location"] == "/monitor"
-    r = c.post("/auth/login", data={"token": "wrong", "next": "/app/activity"})
-    assert r.status_code == 303 and "/signin?next=/app/activity&error=1" in r.headers["location"]
+    for nxt in ("/app/dashboard", "/app/evil", "https://x", "//x", '"><script>x</script>'):
+        body = c.get("/signin", params={"next": nxt}).text
+        assert "<script>x" not in body and "https://x" not in body and "evil" not in body, nxt
+        assert "Continue with Google" in body and 'type="password"' not in body
+    assert c.post("/auth/login", data={"token": MONITOR_TOKEN}).status_code in (404, 405)
 
 
 def test_monitor_redirects_signed_in_browser_only(monkeypatch):
@@ -221,7 +214,7 @@ def test_monitor_redirects_signed_in_browser_only(monkeypatch):
     c = anon_local(tb, monkeypatch)
     assert c.get("/monitor", headers=HTML).headers["location"] == "/signin"
     assert c.get("/monitor").status_code == 401
-    c.post("/auth/login", data={"token": MONITOR_TOKEN})
+    login_session(c)
     r = c.get("/monitor", headers=HTML)
     assert r.status_code == 303 and r.headers["location"] == "/app/dashboard"
     assert c.get("/monitor", headers={"Accept": "application/json"}).status_code == 200  # non-HTML caller keeps HTML
@@ -236,11 +229,15 @@ def test_monitor_redirects_signed_in_browser_only(monkeypatch):
     assert c.get("/monitor", headers={**BEARER, **HTML}).status_code == 200
 
 
-def test_monitor_503_when_token_unset(monkeypatch):
+def test_monitor_token_unset_redirects_browser_never_503(monkeypatch):
     tb = make_twilio_toolbox()[0]
     make_app_client(tb, monkeypatch, monitor=None)
     c = TestClient(appmod.app, follow_redirects=False)
-    assert c.get("/monitor").status_code == 503 and c.get("/monitor", headers=HTML).status_code == 503
+    assert c.get("/monitor").status_code == 401
+    r = c.get("/monitor", headers=HTML)
+    assert r.status_code == 303 and r.headers["location"] == "/signin"
+    login_session(c)
+    assert c.get("/monitor", headers=HTML).headers["location"] == "/app/dashboard"
 
 
 def test_old_routes_unchanged(monkeypatch):
@@ -271,10 +268,13 @@ def test_api_get_auth_matrix(monkeypatch, url):
     assert "www-authenticate" not in {k.lower() for k in r.headers}
     r = c.get(url, headers=BEARER)
     assert r.status_code == 200 and r.headers["cache-control"] == "no-store", url
-    c.post("/auth/login", data={"token": MONITOR_TOKEN})
+    login_session(c)
     assert c.get(url).status_code == 200  # session cookie works too
     make_app_client(tb, monkeypatch, monitor=None)
-    assert TestClient(appmod.app).get(url).status_code == 503
+    no_token = TestClient(appmod.app)
+    assert no_token.get(url, headers=BEARER).status_code == 401  # Bearer only works when MONITOR_TOKEN is set
+    login_session(no_token)
+    assert no_token.get(url).status_code == 200
 
 
 @pytest.mark.parametrize("url", POSTS)
@@ -300,7 +300,8 @@ def test_api_post_guards(monkeypatch, url):
     r = c.post(url, content="not json", headers={**BEARER, "Content-Type": "application/json"})
     assert r.status_code == 422 and r.json()["error"] == "invalid"
     make_app_client(tb, monkeypatch, monitor=None)
-    assert TestClient(appmod.app).post(url, json={}).status_code == 503
+    no_token = TestClient(appmod.app)
+    assert no_token.post(url, json={}).status_code == 401  # never 503 any more
 
 
 def test_decide_body_must_be_an_object(monkeypatch):
