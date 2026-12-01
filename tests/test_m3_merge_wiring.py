@@ -67,12 +67,14 @@ def test_loader_setup_fields_from_store_everything_else_from_yaml(tmp_path):
         "email_rate_limit_per_hour": 999,
         "trust": base.trust.model_copy(update={"owner_whatsapp": "whatsapp:+2349999999999"}),
         "autonomy": base.autonomy.model_copy(update={"acts_alone": ["refund"], "needs_approval": []}),
-        "contact": base.contact.model_copy(update={"email": "evil@x.test"})})
+        "contact": base.contact.model_copy(update={"email": "evil@x.test"}),
+        "business_name": "Stored Biz", "reminder_hours_before": 7})
     s.save_config(stored)
     out = load_or_seed_config(s, yaml_copy(tmp_path))
     for f in SETUP_FIELDS:
         assert getattr(out, f) == getattr(stored, f)
-    for f in ("trust", "autonomy", "contact", "signature", "ai_disclosure", "email_rate_limit_per_hour"):
+    assert {"business_name", "contact", "signature", "reminder_hours_before"} <= set(SETUP_FIELDS)
+    for f in ("trust", "autonomy", "ai_disclosure", "email_rate_limit_per_hour"):
         assert getattr(out, f) == getattr(base, f), f
 
 

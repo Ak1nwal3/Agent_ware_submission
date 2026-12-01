@@ -63,7 +63,10 @@ def page_file(request):
 
 
 # Criteria 1-5: public pages and style sheet.
-@pytest.mark.parametrize("path", sorted(PAGES))
+PUBLIC = ["/", "/signin"]  # /signup is signed-in only
+
+
+@pytest.mark.parametrize("path", PUBLIC)
 def test_pages_are_public_html(client, path):
     r = client[1].get(path)
     assert r.status_code == 200
@@ -76,11 +79,23 @@ def test_styles_css_public(client):
     assert r.status_code == 200 and r.headers["content-type"].startswith("text/css")
 
 
-@pytest.mark.parametrize("path", [*sorted(PAGES), "/assets/styles.css"])
+@pytest.mark.parametrize("path", [*PUBLIC, "/assets/styles.css"])
 def test_public_when_monitor_token_unset(monkeypatch, path):
     tb, *_ = make_twilio_toolbox()
     c = make_app_client(tb, monkeypatch, monitor=None)
     assert c.get(path).status_code == 200
+
+
+def test_signup_503_when_monitor_token_unset(monkeypatch):
+    tb, *_ = make_twilio_toolbox()
+    c = make_app_client(tb, monkeypatch, monitor=None)
+    assert c.get("/signup").status_code == 503
+
+
+def test_signup_html_served_when_signed_in(client):
+    r = client[1].get("/signup", headers=BEARER)
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
+    assert r.text == read("signup.html")
 
 
 # Criteria 6-9: existing routes stay guarded.
@@ -146,7 +161,8 @@ def test_internal_links_resolve(client):
     assert {"/", "/signin", "/signup", "/monitor"} <= links
     for href in sorted(links):
         want = {401} if href == "/monitor" else {200}
-        assert client[1].get(href).status_code in want, href
+        h = BEARER if href == "/signup" else {}
+        assert client[1].get(href, headers=h).status_code in want, href
 
 
 def test_stylesheet_link_resolves(client):
@@ -177,7 +193,7 @@ def test_signin_token_form():
 
 def test_signup_connect_form():
     p = Page(read("signup.html"))
-    forms = p.of("form")
+    forms = [f for f in p.of("form") if f.get("action") != "/auth/logout"]  # the sign-out form is checked in test_logout_form.py
     assert len(forms) == 1 and forms[0]["action"] == "/auth/google/connect" and forms[0]["method"].lower() == "post"
 
 
@@ -194,7 +210,7 @@ ALLOWED_ACTIONS = {"signin.html": {"/auth/login"}, "signup.html": {"/auth/google
 
 def test_no_form_action_and_no_cookie(client):
     for path, name in PAGES.items():
-        actions = {f.get("action") for f in Page(read(name)).of("form") if f.get("action")}
+        actions = {f.get("action") for f in Page(read(name)).of("form") if f.get("action")} - {"/auth/logout"}
         assert actions <= ALLOWED_ACTIONS[name]
         assert "set-cookie" not in client[1].get(path).headers
     assert not Page(read("index.html")).of("form")

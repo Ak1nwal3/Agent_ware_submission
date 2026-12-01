@@ -187,6 +187,9 @@ class FStore:
     def emails_sent_since(self, t):
         return self.sent
 
+    def clear_sheets_refs(self):
+        return 0
+
 
 class FClock:
     def now(self):
@@ -321,3 +324,14 @@ def test_self_check_c17_service_name_case_spacing(cfg, name):
 def test_self_check_c17_inner_spacing(cfg):
     # Inner whitespace is not normalised by find_service: "Hair  Coloring" is an unknown item (fails closed).
     assert sc(cfg, line_items=[("Hair  Coloring", 20000)]).price_matches_list is False
+
+
+def test_setup_fields_is_the_nine_name_tuple_and_disjoint_from_protected_paths():
+    """m6-onboarding-live contract change 1: SETUP_FIELDS lives in contracts/config.py."""
+    from backoffice.contracts.config import PROTECTED_PATHS, SETUP_FIELDS
+    assert SETUP_FIELDS == ("services", "hours", "buffer_minutes", "appointment_minutes", "follow_ups", "business_name",
+                            "contact", "signature", "reminder_hours_before")
+    assert len(SETUP_FIELDS) == 9 and set(SETUP_FIELDS) <= set(BusinessConfig.model_fields)
+    assert not set(SETUP_FIELDS) & PROTECTED_PATHS and not {"timezone", "currency"} & set(SETUP_FIELDS)
+    from backoffice.onboarding.apply import SETUP_FIELDS as via_apply  # still importable from apply
+    assert via_apply is SETUP_FIELDS

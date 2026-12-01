@@ -36,6 +36,14 @@ def _price(cfg: BusinessConfig, value: float) -> str:
     return f"{cfg.currency} {value:,.0f}"
 
 
+def _short(value) -> str:
+    """One line, control characters removed, secrets masked. Never cut: the owner approves the full value."""
+    raw = str(value).replace("\r\n", "\n").replace("\r", "\n")
+    raw = " / ".join(part for part in (p.strip() for p in raw.split("\n")) if part)
+    text = " ".join("".join(ch if ch.isprintable() else " " for ch in raw).split())
+    return redact_secrets(text)
+
+
 def describe(change: FieldChange, cfg: BusinessConfig) -> str:
     if change.path == "services":
         values = change.value if isinstance(change.value, list) else []
@@ -47,6 +55,9 @@ def describe(change: FieldChange, cfg: BusinessConfig) -> str:
             bits.append(_price(cfg, float(item["price"])))
         if "duration_min" in item:
             bits.append(f"{int(item['duration_min'])} min")
+        aliases = item.get("aliases")
+        if isinstance(aliases, list) and aliases:
+            bits.append("also called " + _short(", ".join(str(a) for a in aliases)))
         return f"{head}: {', '.join(bits)}" if bits else head
     if change.path == "hours":
         value = change.value if isinstance(change.value, dict) else {}
@@ -62,7 +73,21 @@ def describe(change: FieldChange, cfg: BusinessConfig) -> str:
         return f"Default appointment length: {change.value} min"
     if change.path == "buffer_minutes":
         return f"Buffer between appointments: {change.value} min"
-    return f"{change.path}: {change.value}"
+    if change.path == "business_name":
+        return f"Business name: {_short(change.value)}"
+    if change.path == "contact":
+        v = change.value if isinstance(change.value, dict) else {}
+        parts = [f"{label} {_short(v[key]) if str(v.get(key) or '').strip() else 'none'}"
+                 for key, label in (("email", "email"), ("phone", "phone"), ("address", "address"))]
+        return "Contact: " + "; ".join(parts)
+    if change.path == "signature":
+        return f"Signature: {_short(change.value)}"
+    if change.path == "follow_ups":
+        v = change.value if isinstance(change.value, dict) else {}
+        return f"Follow-ups: after {_short(v.get('after_days', '?'))} days, at most {_short(v.get('max_follow_ups', '?'))}"
+    if change.path == "reminder_hours_before":
+        return f"Reminders: {_short(change.value)} hours before"
+    return f"{change.path}: {_short(change.value)}"
 
 
 def render_summary(draft: ConfigDraft, cfg: BusinessConfig, draft_id: int | None) -> str:

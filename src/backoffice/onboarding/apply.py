@@ -3,15 +3,14 @@ from __future__ import annotations
 
 from typing import NamedTuple
 
-from backoffice.contracts.config import BusinessConfig, ConfigVersion, apply_draft
+from backoffice.contracts.config import SETUP_FIELDS, BusinessConfig, ConfigVersion, apply_draft
 from backoffice.contracts.db import Approval
 from backoffice.contracts.pipeline import Toolbox
 
 from .draft import describe, draft_from, draft_number
 
 
-# The only BusinessConfig fields a draft or an undo may touch; everything else comes from yaml/env.
-SETUP_FIELDS = ("services", "hours", "buffer_minutes", "appointment_minutes", "follow_ups")
+__all__ = ["SETUP_FIELDS", "ApplyOutcome", "current_config", "approve", "undo"]  # SETUP_FIELDS lives in contracts.config
 
 
 class ApplyOutcome(NamedTuple):

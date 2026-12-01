@@ -102,6 +102,19 @@ class TelegramOwnerChannel:
             raise TelegramError(f"download: {type(e).__name__}") from None
         return r.content, info["file_path"]
 
+    # --- public helpers for the web link flow ---
+    def call(self, method: str, payload: dict):
+        """Public wrapper of the transport; always raises a token-free TelegramError."""
+        try:
+            return self._call(method, payload)
+        except TelegramError:
+            raise
+        except Exception as e:
+            raise TelegramError(f"{method}: {self._scrub(type(e).__name__)}") from None
+
+    def set_owner_id(self, owner_id: int) -> None:
+        self._cfg.trust.owner_telegram_id = owner_id
+
     # --- OwnerChannel ---
     def verify_signature(self, url: str, form: dict[str, str], signature: str) -> bool:
         if not signature or not self._secret.strip():
