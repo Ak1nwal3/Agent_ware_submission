@@ -18,7 +18,7 @@ from .decide import decide
 from .safety import inspect_untrusted, redact_secrets
 from .scheduling import (choose_slot, is_day_only, local, render_booking_email, render_clarify_email,
                          render_holding_email, render_offer_question)
-from .selfcheck import self_check
+from .executor import run_self_check
 
 
 def process_input(item: InboundItem, tools: Toolbox) -> PipelineResult:
@@ -151,9 +151,7 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
         body, slot, items = render_clarify_email(cfg, ext.client_name, q), None, []
 
     if result is None and ((decision.action == "act" and body) or decision.action == "clarify"):
-        check = self_check(item, tools, to=item.sender, body=body, line_items=items, slot=slot)
-        audit(tools, item, "self_check:" + ("pass" if check.passed else "fail"), "",
-              check.model_dump_json(), "; ".join(check.issues) or "all checks passed", flags)
+        check = run_self_check(item, tools, to=item.sender, body=body, line_items=items, slot=slot, flags=flags)
         if not check.passed:
             why = "self-check failed: " + ("; ".join(check.issues) or "tone/other")
             decision = Decision(action="ask_owner", proposed=decision.proposed, reason=why, needs_owner_because=why,
@@ -163,7 +161,7 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
         pass  # a records handler already acted (and audited each tool call)
     elif decision.action == "act" and svc and slot:
         try:
-            result = A.act_booking(ctx, svc, slot, subject, body, ext.client_name)
+            result = A.act_booking(ctx, svc, slot, subject, body, ext.client_name, check=check)
         except ActionBlocked as b:  # calendar switched off between the free-slot check and the booking: nothing was written
             if not calendar_hold(b.reason):
                 raise
@@ -172,7 +170,7 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
     elif decision.action == "act" and item.task == "triage":
         result = A.act_triage(ctx, ext.summary or clean[:500])
     elif decision.action == "clarify":
-        result = A.act_clarify(ctx, subject, body)
+        result = A.act_clarify(ctx, subject, body, check=check)
     elif decision.action == "ignore":
         result = A.act_ignore(ctx)
     else:
@@ -300,13 +298,11 @@ def _holding(ctx: A.Ctx, item: InboundItem, tools: Toolbox, ext: Extraction, cli
             ctx.holding_note = "already"
             return
         subject, body = render_holding_email(tools.config, ext.client_name)
-        chk = self_check(item, tools, to=item.sender, body=body, line_items=(), slot=None)
-        audit(tools, item, "self_check:" + ("pass" if chk.passed else "fail"), "",
-              chk.model_dump_json(), "; ".join(chk.issues) or "holding reply checked", ctx.flags)
+        chk = run_self_check(item, tools, to=item.sender, body=body, flags=ctx.flags, ok_reason="holding reply checked")
         if not chk.passed:
             ctx.holding_note = "failed: self-check failed"
             return
-        A.act_holding_reply(ctx, subject, body)
+        A.act_holding_reply(ctx, subject, body, check=chk)
     except Exception as e:
         ctx.holding_note = f"failed: error ({type(e).__name__})"
 

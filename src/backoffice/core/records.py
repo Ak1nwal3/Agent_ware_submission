@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
+from backoffice.contracts.actions import Action, CancelArgs, RescheduleArgs, SheetsRowArgs
 from backoffice.contracts.db import Booking, Document, Quote, Thread
 from backoffice.contracts.llm_steps import ActResult, Classification, Decision, Extraction, SelfCheckResult
 from backoffice.contracts.tools import ActionBlocked
@@ -17,7 +18,7 @@ from .blocked import blocked_text, calendar_hold, is_pause_like, sheets_hold
 from .scheduling import (choose_slot, is_day_only, local, render_answer_email, render_cancel_email,
                          render_offer_question, render_quote_email, render_reschedule_email, render_time_question,
                          duration_min, in_hours)
-from .selfcheck import self_check
+from . import executor as X
 
 KINDS = {"send_quote", "log_document", "answer_question", "cancel_booking", "reschedule"}
 # backstop for the LLM flag: text asking to use new/changed bank details (rule 4)
@@ -58,20 +59,19 @@ def handle(ctx: A.Ctx, cls: Classification, ext: Extraction, d: Decision) -> Out
 
 
 def _check(ctx: A.Ctx, body: str, items=(), slot=None) -> SelfCheckResult:
-    chk = self_check(ctx.item, ctx.tools, to=ctx.item.sender, body=body, line_items=items, slot=slot)
-    audit(ctx.tools, ctx.item, "self_check:" + ("pass" if chk.passed else "fail"), "", chk.model_dump_json(),
-          "; ".join(chk.issues) or "all checks passed", ctx.flags)
-    return chk
+    return X.run_self_check(ctx.item, ctx.tools, to=ctx.item.sender, body=body, line_items=items, slot=slot,
+                            flags=ctx.flags)
 
 
 def _failed_check(d: Decision, chk: SelfCheckResult) -> Out:
     return Out(_ask(d, "self-check failed: " + ("; ".join(chk.issues) or "tone/other")), check=chk)
 
 
-def _send_or_result(ctx: A.Ctx, subject: str, body: str, what: str) -> ActResult | None:
+def _send_or_result(ctx: A.Ctx, subject: str, body: str, what: str, chk: SelfCheckResult, reply_type: str,
+                    items=()) -> ActResult | None:
     """None = sent. Otherwise the final ActResult (customer mail not sent, owner told)."""
     try:
-        A._send(ctx, subject, body, what)
+        A._send(ctx, subject, body, what, reply_type=reply_type, check=chk, items=items)
         return None
     except ActionBlocked as b:
         if is_pause_like(b.reason):
@@ -86,8 +86,7 @@ def _send_or_result(ctx: A.Ctx, subject: str, body: str, what: str) -> ActResult
 def _sheet(ctx: A.Ctx, tab: str, row: list, what: str) -> str | None:
     """Append one row. Failure never rolls anything back: the owner is told. Returns the row ref or None."""
     try:
-        ref = ctx.retry("sheets.append_row", lambda: ctx.tools.sheets.append_row(tab, row), {"tab": tab, "row": row},
-                        f"log {what} to the spreadsheet")
+        ref = X.unwrap(A._sheet(ctx, SheetsRowArgs(tab=tab, row=row), reason=f"log {what} to the spreadsheet")).result.get("ref")
     except Exception as e:
         if isinstance(e, ActionBlocked) and sheets_hold(e.reason):
             return None  # Sheets switched off on purpose: the tool_blocked audit row is the record, no owner alert
@@ -104,16 +103,6 @@ def _sheet(ctx: A.Ctx, tab: str, row: list, what: str) -> str | None:
     except Exception:
         pass
     return str(ref or "")
-
-
-def _upd(ctx: A.Ctx, b: Booking) -> None:
-    """store.update_booking with an audit row (rule 10); re-raises so callers keep their alerts."""
-    try:
-        ctx.tools.store.update_booking(b)
-    except Exception as e:
-        audit(ctx.tools, ctx.item, "tool_error", "store.update_booking", type(e).__name__, f"booking {b.id} {b.status}", ctx.flags)
-        raise
-    audit(ctx.tools, ctx.item, "tool_call", "store.update_booking", f"booking {b.id} {b.status}", "update booking", ctx.flags)
 
 
 def _cell(v, n: int = 100):
@@ -134,10 +123,10 @@ def _quote(ctx: A.Ctx, cls: Classification, ext: Extraction, d: Decision) -> Out
     chk = _check(ctx, body, items)
     if not chk.passed:
         return _failed_check(d, chk)
-    if (r := _send_or_result(ctx, subject, body, "Quote")) is not None:
+    if (r := _send_or_result(ctx, subject, body, "Quote", chk, "quote", items)) is not None:
         return Out(d, r, chk)
     A._label(ctx, "backoffice/quote")
-    A._mark_read(ctx)
+    A._mark_handled(ctx)
     now = t.clock.now()
     tid = None
     try:
@@ -189,7 +178,7 @@ def _document(ctx: A.Ctx, cls: Classification, ext: Extraction, d: Decision) -> 
                   "Something failed")
         return Out(d, ActResult(outcome="failed", detail="document not stored"))
     A._label(ctx, f"backoffice/{kind}")
-    A._mark_read(ctx)  # never replies to the sender, never pays
+    A._mark_handled(ctx)  # never replies to the sender, never pays
     return Out(d, ActResult(outcome="acted", detail=f"{kind} logged"))
 
 
@@ -206,10 +195,10 @@ def _question(ctx: A.Ctx, cls: Classification, ext: Extraction, d: Decision) -> 
     chk = _check(ctx, body, items)
     if not chk.passed:
         return _failed_check(d, chk)
-    if (r := _send_or_result(ctx, "Re: " + (ctx.item.subject[:100] or "your question"), body, "Answer")) is not None:
+    if (r := _send_or_result(ctx, "Re: " + (ctx.item.subject[:100] or "your question"), body, "Answer", chk, "answer", items)) is not None:
         return Out(d, r, chk)
     A._label(ctx, "backoffice/question")
-    A._mark_read(ctx)
+    A._mark_handled(ctx)
     return Out(d, ActResult(outcome="acted", detail="answered from config"), chk)
 
 
@@ -251,33 +240,14 @@ def _cancel(ctx: A.Ctx, cls: Classification, ext: Extraction, d: Decision) -> Ou
     chk = _check(ctx, body)
     if not chk.passed:
         return _failed_check(d, chk)
-    try:
-        ctx.retry("calendar.cancel_event", lambda: t.calendar.cancel_event(b.calendar_event_id),
-                  {"event_id": b.calendar_event_id}, "cancel the booking the sender asked to cancel")
-    except ActionBlocked as e:
-        if calendar_hold(e.reason):
-            raise  # calendar switched off: pipeline turns this into an owner ask, approvals into a retry notice
-        if is_pause_like(e.reason):
-            return Out(d, ActResult(outcome="paused", detail=_PAUSED), chk)
-        ctx.alert(f"Cancel for {ctx.who} failed: {blocked_text(e.reason)}", "Cancel failed")
-        return Out(d, ActResult(outcome="failed", detail=blocked_text(e.reason)), chk)
-    except Exception as e:
-        ctx.alert(f"Cancel for {ctx.who} failed: calendar error ({type(e).__name__}). Nothing was sent.", "Cancel failed")
-        return Out(d, ActResult(outcome="failed", detail="calendar error"), chk)
-    try:
-        b.status = "cancelled"
-        _upd(ctx, b)
-    except Exception:
-        ctx.alert(f"The booking of {ctx.who} was removed from the calendar but my records could not be updated.")
-    else:
-        A.sync_client_row(ctx, b.client_id)
-    if (r := _send_or_result(ctx, subject, body, "Cancellation confirmation")) is not None:
-        if r.outcome == "paused":  # other failures were already alerted in _send_or_result
-            ctx.alert(f"The booking of {ctx.who} ({b.service}) was cancelled, but the confirmation email was held by Pause. "
-                      "Please tell them after Resume.", "Cancel not confirmed")
-        return Out(d, ActResult(outcome="failed", detail=f"cancelled; {r.detail}"), chk)  # no rollback: their own request
+    o = X.execute(Action(kind="cancel", origin=ctx.origin, provenance=f"gmail:{it.id}", input_id=it.id,
+                         args=CancelArgs(booking_id=b.id or 0, subject=subject, body=body)), t, ctx=ctx, check=chk,
+                  autonomy_decided=True, extra={"booking": b})
+    if (r := o.result.get("act")) is not None:
+        return Out(d, r, chk)
+    X.unwrap(o)  # calendar hold: the pipeline turns this into an owner ask, approvals into a retry notice
     A._label(ctx, "backoffice/cancel")
-    A._mark_read(ctx)
+    A._mark_handled(ctx)
     ctx.to_owner(OT.cancel_notice(cfg, it.sender, b.service, b.start))
     return Out(d, ActResult(outcome="acted", detail=f"cancelled {b.service}"), chk)
 
@@ -315,62 +285,24 @@ def _reschedule(ctx: A.Ctx, cls: Classification, ext: Extraction, d: Decision) -
     chk = _check(ctx, body, items, slot)
     if not chk.passed:
         return _failed_check(d, chk)
-    return Out(d, move_booking(ctx, b, svc, slot, subject, body, ext.client_name), chk)
+    return Out(d, move_booking(ctx, b, svc, slot, subject, body, ext.client_name, check=chk), chk)
 
 
 def move_booking(ctx: A.Ctx, b: Booking, svc, slot, subject: str, body: str, client_name: str | None,
-                 notify: bool = True) -> ActResult:
+                 notify: bool = True, check: SelfCheckResult | None = None) -> ActResult:
     """Move the calendar event, update the row, confirm by email. Send fails -> move back once, else tell the owner."""
     t, it, cfg = ctx.tools, ctx.item, ctx.tools.config
-    old = (b.start, b.end, b.status, b.reminder_sent)
-    try:
-        ctx.retry("calendar.move_event", lambda: t.calendar.move_event(b.calendar_event_id, slot[0], slot[1]),
-                  {"event_id": b.calendar_event_id, "start": slot[0].isoformat()}, "move the booking")
-    except ActionBlocked as e:
-        if calendar_hold(e.reason):
-            raise  # calendar switched off: nothing was changed, the caller decides
-        if is_pause_like(e.reason):
-            return ActResult(outcome="paused", detail=_PAUSED)
-        ctx.alert(f"Reschedule for {ctx.who} failed: {blocked_text(e.reason)}", "Reschedule failed")
-        return ActResult(outcome="failed", detail=blocked_text(e.reason))
-    except Exception as e:
-        ctx.alert(f"Reschedule for {ctx.who} failed: calendar error ({type(e).__name__}). Nothing was sent.", "Reschedule failed")
-        return ActResult(outcome="failed", detail="calendar error")
-
-    def store_row(start, end, status, reminder) -> None:
-        b.start, b.end, b.status, b.reminder_sent = start, end, status, reminder
-        _upd(ctx, b)
-
-    stored = True
-    try:
-        store_row(slot[0], slot[1], "moved", False)  # reminder fires again for the new time
-    except Exception:
-        stored = False
-        ctx.alert(f"The booking of {ctx.who} was moved on the calendar but my records could not be updated.")
-    if (r := _send_or_result(ctx, subject, body, "Reschedule confirmation")) is not None:
-        def back() -> bool:
-            try:
-                ctx.call("calendar.move_event", lambda: t.calendar.move_event(b.calendar_event_id, old[0], old[1]),
-                         {"event_id": b.calendar_event_id}, "rollback: no half-send")
-                return True
-            except Exception:
-                return False
-        rolled = back() or back()
-        if rolled:
-            try:
-                store_row(*old)
-            except Exception:
-                pass
-        if r.outcome == "paused" and rolled:
-            return ActResult(outcome="paused", detail="paused before send; event moved back")
-        if not rolled:
-            ctx.alert(f"Confirmation to {ctx.who} was not sent and the event for {b.service} could not be moved back. "
-                      "Please check the calendar.", "Reschedule failed")
-        return ActResult(outcome="failed", detail=r.detail if rolled else "send failed; rollback failed")
-    if stored:  # after the send succeeded, so a rolled-back move never reaches the sheet
+    o = X.execute(Action(kind="reschedule", origin=ctx.origin, provenance=f"gmail:{it.id}", input_id=it.id,
+                         args=RescheduleArgs(booking_id=b.id or 0, start=slot[0], end=slot[1], subject=subject, body=body)),
+                  t, ctx=ctx, check=check, autonomy_decided=True, extra={"booking": b})
+    if (r := o.result.get("act")) is not None:
+        return r
+    X.unwrap(o)  # calendar hold: nothing was changed, the caller decides
+    old = o.result["old"]
+    if o.result["stored"]:  # after the send succeeded, so a rolled-back move never reaches the sheet
         A.sync_client_row(ctx, b.client_id)
     A._label(ctx, "backoffice/reschedule")
-    A._mark_read(ctx)
+    A._mark_handled(ctx)
     if notify:
         ctx.to_owner(OT.reschedule_notice(cfg, it.sender, b.service, old[0], slot))
     return ActResult(outcome="acted", detail=f"moved {svc.name}")
@@ -397,7 +329,7 @@ def execute_reschedule(ctx: A.Ctx, p: dict, sender: str, name: str | None, new_s
     chk = _check(ctx, body, items, slot)
     if not chk.passed:
         return ActResult(outcome="failed", detail="blocked by self-check: " + ("; ".join(chk.issues) or "tone"))
-    r = move_booking(ctx, b, svc, slot, subject, body, name, notify=False)
+    r = move_booking(ctx, b, svc, slot, subject, body, name, notify=False, check=chk)
     if r.outcome == "acted":
         r.detail = f"Moved {svc.name} to {slot[0].strftime('%a %d %b %H:%M')} and emailed them."
     return r

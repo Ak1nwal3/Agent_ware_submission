@@ -16,7 +16,7 @@ from .audit import audit
 from .blocked import STALE_KEY, STALE_TEXT, blocked_text, calendar_hold, is_pause_like
 from .scheduling import (choose_slot, is_day_only, local, render_booking_email, render_clarify_email,
                          render_offer_question, render_owner_reply_email, render_slot_declined_email)
-from .selfcheck import self_check
+from .executor import run_self_check
 
 
 def is_stale(approval: Approval, tools: Toolbox) -> bool:
@@ -64,7 +64,7 @@ def _execute(ap: Approval, tools: Toolbox, edit_text: str | None) -> ActResult:
     sender = p.get("sender") or ""
     item = InboundItem(id=p.get("message_id") or ap.input_id, source="email", sender=sender,
                        subject=p.get("subject", ""), thread_id=p.get("thread_id"), received_at=tools.clock.now())
-    ctx = A.Ctx(item, tools, flags=list(p.get("flags", [])))
+    ctx = A.Ctx(item, tools, flags=list(p.get("flags", [])), origin="owner")
     tag = f"{'owner_edited' if edit_text is not None else 'owner_approved'}:{ap.id}"
     audit(tools, item, tag, "", f"proposed={p.get('proposed')}", "owner decision", ctx.flags)
     if not sender:
@@ -72,18 +72,16 @@ def _execute(ap: Approval, tools: Toolbox, edit_text: str | None) -> ActResult:
 
     if edit_text is not None:
         subject, body = render_owner_reply_email(cfg, edit_text)
-        chk = self_check(item, tools, to=sender, body=body, line_items=(), slot=None)
-        audit(tools, item, "self_check:" + ("pass" if chk.passed else "fail"), "", chk.model_dump_json(),
-              "; ".join(chk.issues) or "owner reply checked", ctx.flags)
+        chk = run_self_check(item, tools, to=sender, body=body, flags=ctx.flags, ok_reason="owner reply checked")
         if not chk.passed:
             return ActResult(outcome="failed", detail="blocked by self-check: " + ("; ".join(chk.issues) or "tone"))
         try:
-            A._send(ctx, subject, body, "owner-written reply")
+            A._send(ctx, subject, body, "owner-written reply", check=chk)
         except ActionBlocked as b:
             return ActResult(outcome="paused" if is_pause_like(b.reason) else "failed", detail=blocked_text(b.reason))
         except Exception:
             return ActResult(outcome="failed", detail="send failed twice")
-        A._mark_read(ctx)
+        A._mark_handled(ctx)
         return ActResult(outcome="acted", detail="Your reply was sent.")
 
     if p.get("proposed") == "reschedule":
@@ -110,16 +108,14 @@ def _execute(ap: Approval, tools: Toolbox, edit_text: str | None) -> ActResult:
     if slot is None:
         return ActResult(outcome="failed", detail="No free slot is left for this request.")
     subject, body, items = render_booking_email(cfg, svc, slot[0], slot[1], ext.client_name)
-    chk = self_check(item, tools, to=sender, body=body, line_items=items, slot=slot)
-    audit(tools, item, "self_check:" + ("pass" if chk.passed else "fail"), "", chk.model_dump_json(),
-          "; ".join(chk.issues) or "all checks passed", ctx.flags)
+    chk = run_self_check(item, tools, to=sender, body=body, line_items=items, slot=slot, flags=ctx.flags)
     if not chk.passed:
         return ActResult(outcome="failed", detail="blocked by self-check: " + ("; ".join(chk.issues) or "tone"))
     try:
         ctx.client_id = tools.store.upsert_client(Client(email=sender))
     except Exception:
         pass
-    r = A.act_booking(ctx, svc, slot, subject, body, ext.client_name, notify=False)  # owner just approved
+    r = A.act_booking(ctx, svc, slot, subject, body, ext.client_name, notify=False, check=chk)  # owner just approved
     if r.outcome == "acted":
         r.detail = f"Booked {svc.name} on {slot[0].strftime('%a %d %b %H:%M')} and emailed them."
     return r
@@ -130,12 +126,10 @@ def _reoffer(ctx: A.Ctx, ap: Approval, svc, ext: Extraction, sender: str, bookin
     now = tools.clock.now()
     q, offer = render_offer_question(tools.config, tools.calendar, svc, local(tools.config, ext.requested_start), now)
     body = render_clarify_email(tools.config, ext.client_name, q)
-    chk = self_check(item, tools, to=sender, body=body, line_items=(), slot=None)
-    audit(tools, item, "self_check:" + ("pass" if chk.passed else "fail"), "", chk.model_dump_json(),
-          "; ".join(chk.issues) or "re-offer checked", ctx.flags)
+    chk = run_self_check(item, tools, to=sender, body=body, flags=ctx.flags, ok_reason="re-offer checked")
     if not chk.passed:
         return ActResult(outcome="failed", detail="blocked by self-check: " + ("; ".join(chk.issues) or "tone"))
-    r = A.act_clarify(ctx, "Re: " + (p.get("subject", "")[:100] or "your message"), body)
+    r = A.act_clarify(ctx, "Re: " + (p.get("subject", "")[:100] or "your message"), body, check=chk)
     if r.outcome == "clarified":
         r.detail = ("That time was taken, so I offered them new times." if offer
                     else "That time was taken and no free times were found, so I asked them for another time.")
@@ -166,25 +160,23 @@ def reject_approval(ap: Approval, tools: Toolbox) -> ActResult:
         sender = p.get("sender") or ""
         item = InboundItem(id=p.get("message_id") or ap.input_id, source="email", sender=sender,
                            subject=p.get("subject", ""), thread_id=p.get("thread_id"), received_at=tools.clock.now())
-        ctx = A.Ctx(item, tools, flags=list(p.get("flags", [])))
+        ctx = A.Ctx(item, tools, flags=list(p.get("flags", [])), origin="owner")
         audit(tools, item, f"owner_rejected:{ap.id}", "", "picked slot declined", "owner decision", ctx.flags)
         st = _dt(p.get("requested_start"))
         if not sender or st is None:
             return ActResult(outcome="failed", detail="no stored sender or time")
         s = local(cfg, st)
         subject, body = render_slot_declined_email(cfg, p.get("client_name"), f"{s.strftime('%a %d %b')} at {s.strftime('%H:%M')}")
-        chk = self_check(item, tools, to=sender, body=body, line_items=(), slot=None)
-        audit(tools, item, "self_check:" + ("pass" if chk.passed else "fail"), "", chk.model_dump_json(),
-              "; ".join(chk.issues) or "declined email checked", ctx.flags)
+        chk = run_self_check(item, tools, to=sender, body=body, flags=ctx.flags, ok_reason="declined email checked")
         if not chk.passed:
             return ActResult(outcome="failed", detail="self-check failed")
         try:
-            A._send(ctx, subject, body, "picked slot declined")
+            A._send(ctx, subject, body, "picked slot declined", check=chk)
         except ActionBlocked as b:
             return ActResult(outcome="paused" if is_pause_like(b.reason) else "failed", detail=blocked_text(b.reason))
         except Exception:
             return ActResult(outcome="failed", detail="send failed twice")
-        A._mark_read(ctx)
+        A._mark_handled(ctx)
         return ActResult(outcome="acted", detail="declined email sent")
     except Exception as e:
         return ActResult(outcome="failed", detail=f"error: {type(e).__name__}")

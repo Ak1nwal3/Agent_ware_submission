@@ -12,6 +12,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 from typing import Callable
 
+from backoffice.contracts.actions import Action, SendReplyArgs, SheetsRowArgs
 from backoffice.contracts.db import Booking, Client, Quote, Thread
 from backoffice.contracts.llm_steps import ActResult
 from backoffice.contracts.pipeline import InboundItem, Toolbox
@@ -22,7 +23,7 @@ from . import owner_text as OT
 from .audit import audit
 from .blocked import blocked_text, is_hold, service_of
 from .scheduling import clean_name, local
-from .selfcheck import self_check
+from . import executor as X
 
 MAX_OWNER_TEXT = 1400  # WhatsApp reports stay well under the 1600 char message limit
 
@@ -126,7 +127,7 @@ def _deliver(tools: Toolbox, item: InboundItem, kind: str, to: str, subject: str
              thread_id: str | None, sent_reason: str, label: str, mark_sent: Callable[[], None],
              mark_blocked: Callable[[], None], dedupe_within: timedelta) -> ActResult:
     """self-check -> guarded send. `kind` is 'reminder' or 'followup' (audit decision prefix)."""
-    ctx = A.Ctx(item, tools)
+    ctx = A.Ctx(item, tools, origin="scheduler")
     if {"reminder": "reminder", "followup": "follow_up"}[kind] not in tools.config.autonomy.acts_alone:
         audit(tools, item, f"job_{kind}_skipped", "", "not in acts_alone", "owner rules: not allowed alone", ())
         return ActResult(outcome="ignored", detail="not in acts_alone")
@@ -151,7 +152,7 @@ def _deliver(tools: Toolbox, item: InboundItem, kind: str, to: str, subject: str
         pass
 
     try:
-        check = self_check(item, tools, to=to, body=body, line_items=(), slot=None, raise_on_error=True)
+        check = X.run_self_check(item, tools, to=to, body=body, raise_on_error=True, audit_row=False)
         issues = "; ".join(check.issues) or "template checked"
     except Exception as e:
         check, issues = None, f"self-check error ({type(e).__name__})"
@@ -176,9 +177,11 @@ def _deliver(tools: Toolbox, item: InboundItem, kind: str, to: str, subject: str
     if not passed:
         return blocked(f"self-check failed: {issues}")
 
-    args = {"to": to, "subject": subject, "body": body, "thread_id": thread_id}
     try:
-        ctx.retry("gmail.send", lambda: tools.gmail.send(**args), args, sent_reason)
+        X.unwrap(X.execute(Action(kind="send_reply", origin="scheduler", provenance=f"job:{kind}", input_id=item.id,
+                                  args=SendReplyArgs(reply_type={"reminder": "reminder", "followup": "follow_up"}[kind],
+                                                     to=to, subject=subject, body=body, thread_id=thread_id)),
+                           tools, ctx=ctx, check=check, reason=sent_reason))
     except ActionBlocked as b:
         if b.reason == "paused":
             audit(tools, item, "job_paused", "gmail.send", "paused", "global pause; nothing sent, retried after resume",
@@ -475,9 +478,9 @@ def _weekly_facts(tools: Toolbox, since: datetime, now: datetime) -> dict:
 
 def _send_owner_text(tools: Toolbox, item: InboundItem, text: str, decision: str, reason: str) -> ActResult:
     """Owner-chat report through the queue-aware owner channel. Never raises."""
-    ctx = A.Ctx(item, tools)
+    ctx = A.Ctx(item, tools, origin="scheduler")
     try:
-        res = ctx.retry("owner.send", lambda: tools.owner.send_to_owner(text), {"text": text}, reason)
+        res = X.notify_owner(tools, text, ctx=ctx, origin="scheduler", purpose="report", reason=reason)
         status = getattr(res, "status", "sent")
         audit(tools, item, decision, "owner.send", f"{status}: {len(text)} chars", reason, ())
         return ActResult(outcome="acted", detail=f"{reason} ({status})")
@@ -519,7 +522,8 @@ def send_weekly_report(tools: Toolbox, since: datetime, now: datetime) -> ActRes
     row = [local(cfg, now).date().isoformat(), facts["bookings"], facts["quotes_sent"],
            facts["quotes_won"], facts["documents"], facts["open_issues"]]
     try:
-        tools.sheets.append_row("report", row)
+        X.unwrap(X.execute(Action(kind="sheets_row", origin="scheduler", input_id=item.id,
+                                  args=SheetsRowArgs(tab="report", row=row)), tools, item=item, autonomy_decided=True))
         audit(tools, item, "job_weekly_report", "sheets.append_row", "ok", "report row appended", ())
     except ActionBlocked as b:  # a Sheets failure never blocks the WhatsApp report
         audit(tools, item, "job_weekly_report", "sheets.append_row", f"blocked: {b.reason}",

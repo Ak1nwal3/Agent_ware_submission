@@ -12,7 +12,7 @@ from fakes import (NOW, make_toolbox, seed_booking, seed_client, seed_quote, see
 
 from backoffice.contracts.db import AuditRow
 from backoffice.contracts.llm_steps import ActResult, SelfCheckResult
-from backoffice.core import proactive
+from backoffice.core import executor, proactive
 from backoffice.scheduler.jobs import run_due
 
 
@@ -89,12 +89,12 @@ def test_self_check_fault_keeps_the_entity_due_and_alerts_once(monkeypatch, kind
         expected_failure = "job_followup_failed"
         still_pending = lambda: tb.store.get_thread("g-reg").follow_ups_sent == 0
 
-    real = proactive.self_check
+    real = executor.self_check
 
     def boom(*args, **kwargs):
         raise RuntimeError("llm down")
 
-    monkeypatch.setattr(proactive, "self_check", boom)
+    monkeypatch.setattr(executor, "self_check", boom)
     assert run_due(tb, NOW) == []
     assert run_due(tb, NOW) == []
     assert tb.mail.sent == [] and still_pending()
@@ -102,7 +102,7 @@ def test_self_check_fault_keeps_the_entity_due_and_alerts_once(monkeypatch, kind
     assert expected_failure in decisions
     assert len([a for a in tb.owner_fake.alerts if "could not be checked" in a]) == 1
 
-    monkeypatch.setattr(proactive, "self_check", real)
+    monkeypatch.setattr(executor, "self_check", real)
     assert run_due(tb, NOW) == ([f"reminder:{entity.id}"] if kind == "reminder"
                                 else [f"followup:thread:{entity.id}"])
     assert len(tb.mail.sent) == 1

@@ -17,7 +17,8 @@ from pydantic import BaseModel
 from backoffice.contracts.config import PROTECTED_PATHS, SETUP_FIELDS, BusinessConfig, ConfigDraft, FieldChange, Service
 from backoffice.contracts.pipeline import InboundItem, Toolbox
 from backoffice.core.audit import audit
-from backoffice.core.owner_buttons import send as send_with_buttons, yes_cancel
+from backoffice.core.executor import notify_owner
+from backoffice.core.owner_buttons import yes_cancel
 
 from .apply import current_config
 from .draft import build_approval, render_summary
@@ -430,7 +431,7 @@ def _submit(tools: Toolbox) -> SubmitResult:
     new_id = tools.store.add_approval(approval)  # insert first: a failed insert never kills an open draft
     draft.id = new_id
     try:
-        res = send_with_buttons(tools.owner, render_summary(draft, cfg, new_id), yes_cancel(new_id))
+        res = notify_owner(tools, render_summary(draft, cfg, new_id), yes_cancel(new_id), origin="web")
         delivery = "queued" if getattr(res, "status", "sent") == "queued" else "sent"
     except Exception:
         try:

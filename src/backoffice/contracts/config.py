@@ -138,7 +138,7 @@ class ConfigExtraction(BaseModel):
     questions: list[str] = []
 
     @classmethod
-    def unclear(cls) -> "ConfigExtraction":
+    def unclear(cls, reason: str = "invalid or missing LLM output") -> "ConfigExtraction":
         return cls(questions=["I could not read that. Please resend or type it."])
 
 

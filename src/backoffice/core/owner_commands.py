@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from backoffice.contracts.pipeline import InboundItem, Toolbox
 from backoffice.contracts.tools import OwnerInbound
 
-from . import owner_buttons as OB, owner_focus, owner_intent, owner_mail, owner_text as OT
+from . import executor as X, owner_buttons as OB, owner_focus, owner_intent, owner_mail, owner_text as OT
 from . import proactive
 from .approvals import execute_approval, reject_approval
 from .blocked import OWNER_TASK_STALE_TEXT, STALE_TEXT
@@ -43,7 +43,7 @@ def handle_owner_message(msg: OwnerInbound, tools: Toolbox) -> None:
 
 def _say(tools: Toolbox, text: str, buttons=None) -> None:
     try:
-        OB.send(tools.owner, text, buttons)
+        X.notify_owner(tools, text, buttons)
     except Exception:
         pass
 
@@ -127,7 +127,7 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
     m = _SWITCH.match(text)
     if m:
         on = m.group(1).lower() == "pause"
-        st.set_paused(on)
+        X.unwrap(X.pause(tools, on, "owner", item))
         log("owner_pause" if on else "owner_resume", f"paused={on}", "owner command")
         _say(tools, OT.paused() if on else OT.resumed())
         return

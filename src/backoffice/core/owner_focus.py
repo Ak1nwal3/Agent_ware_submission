@@ -7,7 +7,7 @@ from datetime import datetime
 
 from backoffice.contracts.pipeline import Toolbox
 
-from . import owner_buttons as OB, owner_text as OT
+from . import executor as X, owner_buttons as OB, owner_text as OT
 
 TTL_MIN = 30
 _FOCUS, _SIDS, _CAP_SIDS = "owner_focus", "task_sids", 40
@@ -85,7 +85,7 @@ def show(tools: Toolbox, ap, text: str | None = None) -> None:
     else:  # custom text = plan preview
         buttons = OB.yes_cancel(ap.id)
     try:
-        res = OB.send(tools.owner, text, buttons)
+        res = X.notify_owner(tools, text, buttons)
     except Exception:
         return  # card not delivered: a "yes" must not act on it
     set_focus(tools, ap.id)  # status is "sent" or "queued"; both are delivered eventually

@@ -344,8 +344,9 @@ def _notify_owner_pause(tools, paused: bool, changed: bool) -> str:
         return "none"
     try:
         from .core import owner_text
+        from .core.executor import notify_owner
         body = owner_text.paused() if paused else owner_text.resumed()
-        res = tools.owner.send_to_owner("From the website:\n" + body)
+        res = notify_owner(tools, "From the website:\n" + body, origin="web", swallow=True)
         status = getattr(res, "status", "")
         notice = status if status in ("sent", "queued") else "failed"
     except Exception:
@@ -359,7 +360,8 @@ def _notify_owner_pause(tools, paused: bool, changed: bool) -> str:
 def _switch(request: Request, paused: bool):
     st = get_store()
     changed = st.is_paused() != paused
-    st.set_paused(paused)
+    from .core.executor import pause as exec_pause, unwrap
+    unwrap(exec_pause(get_toolbox(), paused, origin="web"))
     try:
         notice = _notify_owner_pause(get_toolbox(), paused, changed)
     except Exception:
@@ -836,7 +838,8 @@ def api_app_settings(section: str):
 def _set_pause(paused: bool):
     tools = get_toolbox()
     changed = tools.store.is_paused() != paused
-    tools.store.set_paused(paused)
+    from .core.executor import pause as exec_pause, unwrap
+    unwrap(exec_pause(tools, paused, origin="web"))
     _audit_web(tools, "web_pause" if paused else "web_resume", "store.set_paused", f"paused={paused}",
                "signed-in web session", subject="pause from this site" if paused else "resume from this site")
     return {"paused": paused, "owner_notice": _notify_owner_pause(tools, paused, changed),

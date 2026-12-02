@@ -160,8 +160,10 @@ def decide(classification: Classification, extraction: Extraction, flags: list[s
             fl.append("invalid_date")
         elif svc is not None and (day_only or not in_hours(cfg, s, s + timedelta(minutes=duration_min(cfg, svc)))):
             need_time = True
-    if {"unknown_item", "invalid_date", "price_mismatch", "impersonation"} & set(fl):
-        return mk("ask_owner", "confirm_booking", "booking request needs the owner", needs_owner_because="flagged request")
+    hard = {"unknown_item", "invalid_date", "price_mismatch", "impersonation"} & set(fl)
+    if hard:
+        return mk("ask_owner", "confirm_booking", "booking request needs the owner",
+                  needs_owner_because="flagged: " + ", ".join(sorted(hard)))
     if "extraction unavailable" in extraction.issues:  # invalid extraction: nothing goes to the customer
         why = "extraction invalid or unclear"
         return mk("ask_owner", "none", why, needs_owner_because=why)

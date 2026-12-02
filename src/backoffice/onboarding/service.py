@@ -15,7 +15,8 @@ from backoffice.contracts.db import Approval
 from backoffice.contracts.pipeline import InboundItem, Toolbox
 from backoffice.contracts.tools import MediaItem, OwnerInbound
 from backoffice.core.audit import audit
-from backoffice.core.owner_buttons import send as send_with_buttons, yes_cancel
+from backoffice.core.executor import notify_owner
+from backoffice.core.owner_buttons import yes_cancel
 from backoffice.core.safety import inspect_untrusted, redact_secrets
 
 from . import prompts
@@ -65,10 +66,7 @@ def _owner_ok(tools: Toolbox, inbound: OwnerInbound) -> bool:
 def _send(tools: Toolbox, text: str, buttons=None) -> str:
     if not text:
         return ""
-    try:
-        send_with_buttons(tools.owner, text, buttons)
-    except Exception:  # the channel queues on its own; never let a send break onboarding
-        pass
+    notify_owner(tools, text, buttons, origin="onboarding", swallow=True)  # the channel queues on its own
     return text
 
 

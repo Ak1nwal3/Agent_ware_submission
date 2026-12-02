@@ -1,132 +1,61 @@
 """Step 4: act or ask the owner. Every tool call is audited. Retry once, then alert; never half-send."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from datetime import datetime
 from email.utils import parseaddr
-from typing import Any, Callable
+from typing import Any
 
+from backoffice.contracts.actions import Action, BookArgs, MailboxArgs, SendReplyArgs, SheetsRowArgs
 from backoffice.contracts.config import Service
 from backoffice.contracts.db import Approval, Booking
-from backoffice.contracts.llm_steps import ActResult, Classification, Decision, Extraction
-from backoffice.contracts.pipeline import InboundItem, OutboundAction, Toolbox
-from backoffice.contracts.tools import ActionBlocked, CalendarEvent
+from backoffice.contracts.llm_steps import ActResult, Classification, Decision, Extraction, SelfCheckResult
+from backoffice.contracts.tools import ActionBlocked
 
+from . import executor as X
 from .audit import audit
-from .blocked import blocked_text, calendar_hold, is_pause_like, sheets_hold
+from .executor import Ctx  # noqa: F401  (moved to executor; re-exported)
+from .blocked import blocked_text, is_pause_like, sheets_hold
 from . import owner_buttons as OB, owner_focus, owner_text as OT
 from .owner_text import safe_text  # noqa: F401  (re-exported)
 from .scheduling import clean_name, local
 
 
-@dataclass
-class Ctx:
-    item: InboundItem
-    tools: Toolbox
-    flags: list[str] = field(default_factory=list)
-    client_id: int = 0
-    outbound: list[OutboundAction] = field(default_factory=list)
-    owner_alert: str | None = None
-    holding_note: str = ""  # code: "" | "already" | "failed: <reason>"
-    holding_sent: bool = False
-    owner_res: Any = None  # SendResult of the last owner message (its sid maps swipe-replies to tasks)
-
-    @property
-    def who(self) -> str:
-        return OT.esc(self.item.sender, 80)
-
-    def call(self, name: str, fn: Callable[[], Any], args: dict, reason: str) -> Any:
-        try:
-            res = fn()
-        except ActionBlocked as b:  # a guard decision, not a tool failure: keep failure counts honest
-            audit(self.tools, self.item, "tool_blocked", name, f"{type(b).__name__}: {b}",
-                  f"{reason} (blocked: {b.reason})", self.flags)
-            raise
-        except Exception as e:
-            audit(self.tools, self.item, "tool_error", name, f"{type(e).__name__}: {e}", reason, self.flags)
-            raise
-        audit(self.tools, self.item, "tool_call", name, "ok" if res is None else str(res), reason, self.flags)
-        self.outbound.append(OutboundAction(tool=name, args=args, result=None if res is None else str(res)))
-        return res
-
-    def retry(self, name, fn, args, reason):
-        """One retry on tool failure; ActionBlocked is a decision, never retried."""
-        try:
-            return self.call(name, fn, args, reason)
-        except ActionBlocked:
-            raise
-        except Exception:
-            return self.call(name, fn, args, reason + " (retry)")
-
-    def alert(self, text: str, title: str = "Needs your attention") -> None:
-        self.to_owner(OT.alert(title, text))
-
-    def to_owner(self, text: str, buttons=None) -> None:
-        self.owner_alert = text
-        try:
-            self.owner_res = self.call("owner.send", lambda: OB.send(self.tools.owner, text, buttons), {"text": text}, "owner alert")
-        except Exception:
-            pass  # already audited; nothing more we can do
-
-    def soft(self, name, fn, args, reason) -> None:
-        try:
-            self.call(name, fn, args, reason)
-        except Exception:
-            pass  # audited by call(); the customer email already left, so do not roll back
-
-
-def _send(ctx: Ctx, subject: str, body: str, reason: str) -> Any:
+def _send(ctx: Ctx, subject: str, body: str, reason: str, *, reply_type: str = "answer",
+          check: SelfCheckResult | None = None, items=(), slot=None) -> Any:
     it = ctx.item  # recipient is ALWAYS the header sender (rule 3)
-    args = {"to": it.sender, "subject": subject, "body": body, "thread_id": it.thread_id}
-    return ctx.retry("gmail.send", lambda: ctx.tools.gmail.send(**args), args, reason)
+    o = X.execute(Action(kind="send_reply", origin=ctx.origin, provenance=f"gmail:{it.id}", input_id=it.id,
+                         args=SendReplyArgs(reply_type=reply_type, to=it.sender, subject=subject, body=body,
+                                            thread_id=it.thread_id, line_items=list(items), slot=slot)),
+                  ctx.tools, ctx=ctx, check=check, autonomy_decided=True, reason=reason)
+    return X.unwrap(o).result.get("message_id")
+
+
+def _mailbox(ctx: Ctx, **kw) -> None:
+    X.execute(Action(kind="mailbox", origin=ctx.origin, input_id=ctx.item.id,
+                     args=MailboxArgs(message_id=ctx.item.id, **kw)), ctx.tools, ctx=ctx, autonomy_decided=True)
 
 
 def _label(ctx: Ctx, label: str) -> None:
-    mid = ctx.item.id
-    ctx.soft("gmail.add_label", lambda: ctx.tools.gmail.add_label(mid, label), {"id": mid, "label": label},
-             f"label {label}")
+    _mailbox(ctx, label=label)
 
 
-def _mark_read(ctx: Ctx) -> None:
-    mid = ctx.item.id
-    ctx.soft("gmail.mark_read", lambda: ctx.tools.gmail.mark_read(mid), {"id": mid}, "mark handled")
+def _mark_handled(ctx: Ctx) -> None:
+    _mailbox(ctx, mark_read=True)
 
 
 def act_booking(ctx: Ctx, svc: Service, slot: tuple[datetime, datetime], subject: str, body: str,
-                client_name: str | None, notify: bool = True) -> ActResult:
+                client_name: str | None, notify: bool = True, check: SelfCheckResult | None = None) -> ActResult:
     t, it = ctx.tools, ctx.item
-    ev = CalendarEvent(title=f"{svc.name} - {clean_name(client_name)}", start=slot[0], end=slot[1])
-    try:
-        eid = ctx.retry("calendar.create_event", lambda: t.calendar.create_event(ev),
-                        {"event": ev.model_dump(mode="json")}, "book the slot")
-    except ActionBlocked as b:
-        if calendar_hold(b.reason):  # calendar switched off / not connected: the caller turns this into an owner ask
-            raise
-        if is_pause_like(b.reason):
-            return ActResult(outcome="paused", detail="paused; mail left unread for retry after Resume")
-        ctx.alert(f"Booking for {ctx.who} failed: {blocked_text(b.reason)}", "Booking failed")
-        return ActResult(outcome="failed", detail=blocked_text(b.reason))
-    except Exception as e:
-        ctx.alert(f"Booking for {ctx.who} failed: calendar error ({type(e).__name__}). Nothing was sent.", "Booking failed")
-        return ActResult(outcome="failed", detail="calendar error")
-
-    try:
-        _send(ctx, subject, body, "confirmation email")
-    except Exception as e:
-        paused = isinstance(e, ActionBlocked) and is_pause_like(e.reason)
-        rolled = _rollback(ctx, eid) or _rollback(ctx, eid)  # one retry
-        if paused and rolled:
-            return ActResult(outcome="paused", detail="paused before send; event rolled back")
-        if paused:  # "failed" so poll_once does not reprocess and double-book on Resume
-            ctx.alert(f"Paused mid-booking for {ctx.who}: calendar event {eid} could not be cancelled. Please remove it.", "Booking failed")
-            return ActResult(outcome="failed", detail="paused; rollback failed")
-        why = blocked_text(e.reason) if isinstance(e, ActionBlocked) else "send failed twice"
-        ctx.alert(f"Confirmation to {ctx.who} could not be sent ({why}). "
-                  + ("The calendar event was cancelled." if rolled else f"WARNING: calendar event {eid} is still on the calendar."), "Email not sent")
-        return ActResult(outcome="failed", detail=why)
-
+    o = X.execute(Action(kind="book", origin=ctx.origin, provenance=f"gmail:{it.id}", input_id=it.id,
+                         args=BookArgs(service=svc.name, start=slot[0], end=slot[1], client_name=client_name,
+                                       subject=subject, body=body, notify=notify)),
+                  t, ctx=ctx, check=check, autonomy_decided=True)
+    if (r := o.result.get("act")) is not None:
+        return r
+    X.unwrap(o)  # a calendar hold (or an unexpected refusal) propagates to the caller as before
+    eid = o.result["event_id"]
     _label(ctx, "backoffice/booking")
-    _mark_read(ctx)
+    _mark_handled(ctx)
     try:
         t.store.add_booking(Booking(client_id=ctx.client_id, service=svc.name, start=slot[0], end=slot[1],
                                     calendar_event_id=str(eid)))
@@ -169,15 +98,13 @@ def sync_client_row(ctx: Ctx, client_id: int | None, name: str = "") -> None:
                ", ".join(dict.fromkeys(b.service for b in sorted(live, key=lambda b: b.start))),
                local(t.config, now).strftime("%Y-%m-%d %H:%M")]
         if not c.sheets_row:
-            ref = ctx.retry("sheets.append_row", lambda: t.sheets.append_row("clients", row), {"tab": "clients", "row": row},
-                            "sync client row")
-            ref = str(ref or "")
+            ref = str(X.unwrap(_sheet(ctx, SheetsRowArgs(tab="clients", row=row))).result.get("ref") or "")
             c.sheets_row = "" if ref.startswith("null:") or ref.endswith("!?") else ref  # never keep a "null:..." / "Clients!?" placeholder
             t.store.upsert_client(c)
             return
         for col, v in zip("ABCDEF", row):
-            ctx.retry("sheets.update_cell", lambda col=col, v=v: t.sheets.update_cell("clients", c.sheets_row, col, v),
-                      {"tab": "clients", "column": col}, "sync client row")
+            X.unwrap(_sheet(ctx, SheetsRowArgs(tab="clients", op="update_cell", column=col, value=v,
+                                               row_ref=c.sheets_row)))
     except Exception as e:  # tool errors were audited by ctx.call; store errors were not, so audit here (rule 10)
         if isinstance(e, ActionBlocked) and sheets_hold(e.reason):
             return  # Sheets switched off on purpose: the tool_blocked audit row is the record, no alert
@@ -187,17 +114,14 @@ def sync_client_row(ctx: Ctx, client_id: int | None, name: str = "") -> None:
             pass
 
 
-def _rollback(ctx: Ctx, eid: Any) -> bool:
-    try:
-        ctx.call("calendar.cancel_event", lambda: ctx.tools.calendar.cancel_event(eid), {"event_id": str(eid)}, "rollback: no half-send")
-        return True
-    except Exception:
-        return False
+def _sheet(ctx: Ctx, args: SheetsRowArgs, reason: str = "sync client row"):
+    return X.execute(Action(kind="sheets_row", origin=ctx.origin, input_id=ctx.item.id, args=args), ctx.tools,
+                     ctx=ctx, autonomy_decided=True, reason=reason)
 
 
-def act_clarify(ctx: Ctx, subject: str, body: str) -> ActResult:
+def act_clarify(ctx: Ctx, subject: str, body: str, check: SelfCheckResult | None = None) -> ActResult:
     try:
-        _send(ctx, subject, body, "one clarifying question")
+        _send(ctx, subject, body, "one clarifying question", reply_type="clarify", check=check)
     except ActionBlocked as b:
         if is_pause_like(b.reason):
             return ActResult(outcome="paused", detail="paused")
@@ -206,7 +130,7 @@ def act_clarify(ctx: Ctx, subject: str, body: str) -> ActResult:
     except Exception:
         ctx.alert(f"Question to {ctx.who} could not be sent after one retry.", "Email not sent")
         return ActResult(outcome="failed", detail="send failed twice")
-    _mark_read(ctx)
+    _mark_handled(ctx)
     return ActResult(outcome="clarified", detail="asked one question")
 
 
@@ -249,10 +173,10 @@ def act_ask_owner(ctx: Ctx, decision: Decision, cls: Classification, ext: Extrac
     return ActResult(outcome="asked_owner", approval_id=aid, detail=why)
 
 
-def act_holding_reply(ctx: Ctx, subject: str, body: str) -> None:
+def act_holding_reply(ctx: Ctx, subject: str, body: str, check: SelfCheckResult | None = None) -> None:
     """Send the fixed holding email. Never raises; records a code in ctx for the owner message."""
     try:
-        _send(ctx, subject, body, "holding reply (complaint/refund)")
+        _send(ctx, subject, body, "holding reply (complaint/refund)", reply_type="holding", check=check)
         ctx.holding_sent, ctx.holding_note = True, "sent"
     except ActionBlocked as b:
         ctx.holding_note = f"failed: {blocked_text(b.reason)}"
@@ -267,7 +191,7 @@ def act_ignore(ctx: Ctx) -> ActResult:
 
 def act_stop(ctx: Ctx) -> ActResult:
     """Rule 7 stop-on-no: mark the mail read, send nothing, no label."""
-    _mark_read(ctx)
+    _mark_handled(ctx)
     return ActResult(outcome="ignored", detail="client said no; no reply sent")
 
 

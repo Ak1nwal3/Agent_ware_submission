@@ -68,8 +68,9 @@ class Extraction(BaseModel):
     flags: list[Flag] = []
 
     @classmethod
-    def unclear(cls) -> "Extraction":
-        return cls(issues=["extraction unavailable"])
+    def unclear(cls, reason: str = "invalid or missing LLM output") -> "Extraction":
+        # decide.py tests `"extraction unavailable" in issues`: keep that exact string first
+        return cls(issues=["extraction unavailable"] + ([reason] if reason != "invalid or missing LLM output" else []))
 
 
 class Decision(BaseModel):
@@ -121,7 +122,7 @@ class EmailCustomersPlan(BaseModel):
     note: str = ""  # at most 2 neutral sentences, no amounts
 
     @classmethod
-    def unclear(cls) -> "EmailCustomersPlan":
+    def unclear(cls, reason: str = "invalid or missing LLM output") -> "EmailCustomersPlan":
         return cls()
 
 
@@ -148,7 +149,7 @@ class ResearchSource(BaseModel):
     url: str = ""
 
     @classmethod
-    def unclear(cls) -> "ResearchSource":
+    def unclear(cls, reason: str = "invalid or missing LLM output") -> "ResearchSource":
         return cls()
 
 
@@ -158,7 +159,7 @@ class ResearchResult(BaseModel):
     sources: list[ResearchSource] = []
 
     @classmethod
-    def unclear(cls) -> "ResearchResult":
+    def unclear(cls, reason: str = "invalid or missing LLM output") -> "ResearchResult":
         return cls()
 
 

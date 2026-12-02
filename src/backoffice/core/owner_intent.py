@@ -5,11 +5,12 @@ from __future__ import annotations
 import os
 from datetime import timedelta
 
+from backoffice.contracts.actions import Action, DocsAppendArgs
 from backoffice.contracts.llm_steps import OwnerIntent
 from backoffice.contracts.pipeline import InboundItem, Toolbox
 from backoffice.contracts.tools import ActionBlocked
 
-from . import owner_mail, owner_text as OT, prompts
+from . import executor as X, owner_mail, owner_text as OT, prompts
 from .audit import audit
 from .blocked import blocked_text
 from .scheduling import local
@@ -38,10 +39,7 @@ def done_before(tools: Toolbox, item: InboundItem, decision: str) -> bool:
 
 
 def _say(tools, text):
-    try:
-        tools.owner.send_to_owner(text)
-    except Exception:
-        pass
+    X.notify_owner(tools, text, swallow=True)
 
 
 def handle(tools: Toolbox, item: InboundItem, intent: OwnerIntent) -> bool:
@@ -113,22 +111,7 @@ def _business_question(tools, item, intent) -> bool:
 
 
 # ---- Docs workspace -------------------------------------------------------------------------------------
-_DOCS = {"notes": ("NOTES_DOC_ID", "notes_doc_id", "Back-Office Notes"),
-         "research": ("RESEARCH_DOC_ID", "research_doc_id", "Back-Office Research")}
-
-
-def _doc_id(tools: Toolbox, which: str, create: bool = True) -> str | None:
-    """env id, else kv id, else create once (owner told once). Never logged."""
-    env, key, title = _DOCS[which]
-    if os.environ.get(env):
-        return os.environ[env]
-    did = tools.store.kv_get(key)
-    if did or not create:
-        return did
-    did = tools.docs.create_doc(title)
-    tools.store.kv_set(key, did)
-    _say(tools, OT.docs_created(title, env, did))
-    return did
+_doc_id = X.docs_id  # env id, else kv id, else create once (executor owns the Docs write path)
 
 
 def _err_text(e: Exception) -> str:
@@ -140,18 +123,19 @@ def _err_text(e: Exception) -> str:
     return type(e).__name__
 
 
-def _write(tools, which, heading, text) -> str:
+def _write(tools, which, heading, text, item_id: str = "") -> str:
     """Append with one retry. Returns "" on success, else a short reason. Never raises."""
     if tools.store.is_paused():
         return "I am paused (send resume)."
     for attempt in range(2):
-        try:
-            tools.docs.append(_doc_id(tools, which), heading, text)
+        o = X.execute(Action(kind="docs_append", origin="owner", input_id=item_id,
+                             args=DocsAppendArgs(doc=which, heading=heading, text=text)), tools)
+        if o.status == "done":
             return ""
-        except ActionBlocked as b:
-            return blocked_text(b.reason)
-        except Exception as e:
-            err = _err_text(e)
+        e = o.result.get("exc")
+        if isinstance(e, ActionBlocked):
+            return blocked_text(e.reason)
+        err = _err_text(e) if isinstance(e, Exception) else "error"
     return f"Google Docs error ({err}) after one retry."
 
 
@@ -175,7 +159,7 @@ def _add_note(tools, item, intent) -> bool:
         return False
     if intent.client:
         text += f"\nClient: {OT.safe_text(intent.client.strip())[:80]}"
-    why = _write(tools, "notes", f"{_stamp(tools)} Note", text)
+    why = _write(tools, "notes", f"{_stamp(tools)} Note", text, item.id)
     audit(tools, item, "owner_note_saved" if not why else "owner_note_failed", "docs.append", why or "saved", "owner note")
     _say(tools, OT.note_saved() if not why else _fail_text(why))
     return True

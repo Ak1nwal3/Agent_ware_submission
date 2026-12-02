@@ -6,6 +6,7 @@ from __future__ import annotations
 import re
 from datetime import timedelta
 
+from backoffice.contracts.actions import Action, EmailCustomersBatchArgs
 from backoffice.contracts.db import Approval
 from backoffice.contracts.gates import check_send
 from backoffice.contracts.llm_steps import ActResult, EmailCustomersPlan
@@ -18,7 +19,7 @@ from .audit import audit
 from .approvals import is_stale
 from .blocked import OWNER_TASK_STALE_TEXT, blocked_text
 from .safety import inspect_untrusted
-from .selfcheck import self_check
+from . import executor as X
 
 MAX_RECIPIENTS = 50  # shortcut: one owner task never mails more than 50 clients; raise when needed
 _EMAIL = re.compile(r"^[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+$")
@@ -73,7 +74,8 @@ def show_preview(tools: Toolbox, ap: Approval) -> None:
 
 def propose(tools: Toolbox, item: InboundItem, plan: EmailCustomersPlan | None) -> None:
     """Build the plan and show the preview. Creates one pending owner_task or nothing."""
-    cfg, say = tools.config, tools.owner.send_to_owner
+    cfg = tools.config
+    say = lambda text: X.notify_owner(tools, text)  # noqa: E731
     plan = plan or EmailCustomersPlan()
     svc = cfg.find_service(plan.service) if plan.service else None
     if plan.service and svc is None:
@@ -86,9 +88,8 @@ def propose(tools: Toolbox, item: InboundItem, plan: EmailCustomersPlan | None) 
         problem = "No customers match (nobody to email)."
     if not problem:
         subject, body, items = render(cfg, svc, note)
-        chk = self_check(_item(tools, "preview", to[0]), tools, to=to[0], body=body, line_items=items)
-        audit(tools, item, "self_check:" + ("pass" if chk.passed else "fail"), "", chk.model_dump_json(),
-              "; ".join(chk.issues) or "plan checked")
+        chk = X.run_self_check(_item(tools, "preview", to[0]), tools, to=to[0], body=body, line_items=items,
+                               ok_reason="plan checked", audit_item=item)
         if not chk.passed:
             problem = "My safety check failed: " + ("; ".join(chk.issues) or "tone") + "."
     if problem:
@@ -126,13 +127,16 @@ def execute(ap: Approval, tools: Toolbox) -> ActResult:
             continue
         try:
             check_send(st, cfg, tools.clock, body)  # explicit gate; the guarded gmail checks again
-            chk = self_check(item, tools, to=to, body=body, line_items=items)
-            audit(tools, item, "self_check:" + ("pass" if chk.passed else "fail"), "", chk.model_dump_json(),
-                  "; ".join(chk.issues) or "all checks passed")
+            chk = X.run_self_check(item, tools, to=to, body=body, line_items=items)
             if not chk.passed:
                 stop = "blocked by self-check: " + ("; ".join(chk.issues) or "tone")
                 break
-            A._send(A.Ctx(item, tools), subject, body, "owner-approved customer email")
+            X.unwrap(X.execute(Action(kind="email_customers_batch", origin="owner", provenance=f"owner_task:{ap.id}",
+                                      input_id=item.id,
+                                      args=EmailCustomersBatchArgs(recipients=[to], subject=subject, body=body,
+                                                                   line_items=items)),
+                               tools, ctx=A.Ctx(item, tools, origin="owner"), check=chk,
+                               reason="owner-approved customer email"))
             sent.append(to)
         except ActionBlocked as b:
             stop = ("paused" if b.reason == "paused" else "rate limit reached" if b.reason == "rate_limited"
