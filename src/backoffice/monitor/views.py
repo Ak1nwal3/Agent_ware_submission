@@ -641,3 +641,21 @@ def build_settings(tools, section: str, tg: dict) -> dict | None:
         return {"state": telegram_state(tg), "account": tg.get("account"), "managed_in": tg.get("managed_in"),
                 "can_disconnect": tg.get("can_disconnect", False)}
     return None
+
+
+def outbox_attention(store, now: datetime, stale_min: int = 5) -> list[dict]:
+    """Read-only monitor card (exec-p2): stuck (failed + result.stuck), unconfirmed (running > stale_min), queued."""
+    out = []
+    for e in store.outbox_list("failed") + store.outbox_list("running") + store.outbox_list("queued"):
+        at = e.updated_at if e.updated_at.tzinfo else e.updated_at.replace(tzinfo=timezone.utc)
+        n = now if now.tzinfo else now.replace(tzinfo=timezone.utc)
+        gave_up = e.status != "done" and e.attempts > 3 and not e.result.get("stuck")  # scheduler MAX_RERUNS
+        if e.status == "failed" and not e.result.get("stuck") and not gave_up:
+            continue
+        if e.status == "running" and not gave_up and n - at < timedelta(minutes=stale_min):
+            continue
+        what = f"gave up after {e.attempts} attempts" if gave_up else {"failed": f"stuck at step {e.result.get('stuck')}", "running": "unconfirmed (no result)",
+                "queued": "queued"}[e.status]
+        out.append({"key": e.key[:10], "kind": e.kind, "input_id": e.input_id, "status": what, "step": e.step,
+                    "updated_at": e.updated_at.isoformat()})
+    return out

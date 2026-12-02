@@ -125,8 +125,9 @@ def _followup_quote_text(cfg, client: Client | None, when: str) -> tuple[str, st
 # ---- the single send path -------------------------------------------------------------------
 def _deliver(tools: Toolbox, item: InboundItem, kind: str, to: str, subject: str, body: str,
              thread_id: str | None, sent_reason: str, label: str, mark_sent: Callable[[], None],
-             mark_blocked: Callable[[], None], dedupe_within: timedelta) -> ActResult:
-    """self-check -> guarded send. `kind` is 'reminder' or 'followup' (audit decision prefix)."""
+             mark_blocked: Callable[[], None], input_id: str) -> ActResult:
+    """self-check -> guarded send. `kind` is 'reminder' or 'followup' (audit decision prefix). `input_id` is the
+    outbox key material (job, entity, discriminator): a repeat of the same one replays instead of resending."""
     ctx = A.Ctx(item, tools, origin="scheduler")
     if {"reminder": "reminder", "followup": "follow_up"}[kind] not in tools.config.autonomy.acts_alone:
         audit(tools, item, f"job_{kind}_skipped", "", "not in acts_alone", "owner rules: not allowed alone", ())
@@ -138,18 +139,6 @@ def _deliver(tools: Toolbox, item: InboundItem, kind: str, to: str, subject: str
     if paused:
         audit(tools, item, "job_paused", "", "paused", "global pause; nothing sent, retried after resume", ())
         return ActResult(outcome="paused", detail="paused; nothing sent")
-
-    try:  # belt-and-braces: a swallowed mark_sent failure must not resend the same entity
-        now = tools.clock.now()
-        for row in tools.store.audit_rows(item.id):
-            if row.decision == f"job_{kind}_sent" and _gt(row.time, now - dedupe_within):
-                # strict '>': a send exactly one full period ago is not a duplicate, so a legitimate
-                # second follow-up on the boundary still goes out.
-                audit(tools, item, f"job_{kind}_skipped", "", "already sent",
-                      "already sent within this period", ())
-                return ActResult(outcome="ignored", detail="already sent within this period")
-    except Exception:  # a read failure falls through to the normal send path
-        pass
 
     try:
         check = X.run_self_check(item, tools, to=to, body=body, raise_on_error=True, audit_row=False)
@@ -178,7 +167,7 @@ def _deliver(tools: Toolbox, item: InboundItem, kind: str, to: str, subject: str
         return blocked(f"self-check failed: {issues}")
 
     try:
-        X.unwrap(X.execute(Action(kind="send_reply", origin="scheduler", provenance=f"job:{kind}", input_id=item.id,
+        X.unwrap(X.execute(Action(kind="send_reply", origin="scheduler", provenance=f"job:{kind}", input_id=input_id,
                                   args=SendReplyArgs(reply_type={"reminder": "reminder", "followup": "follow_up"}[kind],
                                                      to=to, subject=subject, body=body, thread_id=thread_id)),
                            tools, ctx=ctx, check=check, reason=sent_reason))
@@ -261,14 +250,12 @@ def send_appointment_reminder(tools: Toolbox, booking: Booking) -> ActResult:
                     sent_reason="appointment reminder inside the reminder window",
                     label="Reminder", mark_sent=lambda: _set_reminder_sent(tools, booking),
                     mark_blocked=lambda: _set_reminder_sent(tools, booking),
-                    dedupe_within=timedelta(days=3650))  # a reminder is one per booking, ever
+                    input_id=f"{item.id}:{booking.start.isoformat()}")  # a reschedule re-arms it
 
 
 def _set_reminder_sent(tools: Toolbox, booking: Booking) -> None:
-    # shortcut: no get_booking in the Store contract, so re-read by start time; only the flag changes on
-    # the fresh row, and a booking cancelled meanwhile is left untouched.
-    fresh = next((b for b in tools.store.bookings_between(booking.start, booking.start + timedelta(seconds=1))
-                  if b.id == booking.id), None)
+    # stale-write guard (not a duplicate guard): re-read, so a booking cancelled meanwhile is left untouched
+    fresh = tools.store.get_booking(booking.id)
     if fresh is None or fresh.status != "confirmed":
         return
     fresh.reminder_sent = True
@@ -353,7 +340,7 @@ def _chase_thread(tools: Toolbox, thread: Thread, now: datetime) -> ActResult:
     return _deliver(tools, item, "followup", to, subject, body, gid,
                     sent_reason="reply chase in a thread waiting on the customer", label="Follow-up",
                     mark_sent=sent, mark_blocked=lambda: _touch_thread(tools, thread, now),
-                    dedupe_within=tools.clock.delta(days=cfg.follow_ups.after_days))
+                    input_id=f"{item.id}:{thread.follow_ups_sent + 1}")  # n-th follow-up: one key, whatever the day
 
 
 def _touch_thread(tools: Toolbox, thread: Thread, now: datetime) -> None:
@@ -403,7 +390,7 @@ def _chase_quote(tools: Toolbox, thread: Thread | None, quote: Quote, now: datet
     return _deliver(tools, item, "followup", to, subject, body, gid,
                     sent_reason="quote chase for a sent quote", label="Follow-up",
                     mark_sent=sent, mark_blocked=lambda: _stop_quote(tools, quote),
-                    dedupe_within=tools.clock.delta(days=cfg.follow_ups.after_days))
+                    input_id=f"{item.id}:{quote.follow_ups_sent + 1}")
 
 
 def _stop_quote(tools: Toolbox, quote: Quote) -> None:
@@ -490,10 +477,10 @@ def _send_owner_text(tools: Toolbox, item: InboundItem, text: str, decision: str
         return ActResult(outcome="failed", detail=why)
 
 
-def send_daily_summary(tools: Toolbox, since: datetime, now: datetime) -> ActResult:
+def send_daily_summary(tools: Toolbox, since: datetime, now: datetime, tag: str = "") -> ActResult:
     cfg = tools.config
     day = local(cfg, now).strftime("%Y-%m-%d")
-    item = _item(f"job:daily:{day}", now, OT.owner_key(cfg), "daily summary")
+    item = _item(f"job:daily:{day}" + (f":{tag}" if tag else ""), now, OT.owner_key(cfg), "daily summary")
     try:
         facts = _daily_facts(tools, since, now)
         text = OT.daily_summary(cfg.business_name, local(cfg, now).strftime("%a %d %b"), **facts)
@@ -504,11 +491,11 @@ def send_daily_summary(tools: Toolbox, since: datetime, now: datetime) -> ActRes
     return _send_owner_text(tools, item, text, "job_daily_summary", "daily summary")
 
 
-def send_weekly_report(tools: Toolbox, since: datetime, now: datetime) -> ActResult:
+def send_weekly_report(tools: Toolbox, since: datetime, now: datetime, tag: str = "") -> ActResult:
     cfg = tools.config
     iso = local(cfg, now).isocalendar()
     week = f"{iso.year}-W{iso.week:02d}"
-    item = _item(f"job:weekly:{week}", now, OT.owner_key(cfg), "weekly report")
+    item = _item(f"job:weekly:{week}" + (f":{tag}" if tag else ""), now, OT.owner_key(cfg), "weekly report")
     try:
         facts = _weekly_facts(tools, since, now)
         text = OT.weekly_report(cfg.business_name, week, **facts)

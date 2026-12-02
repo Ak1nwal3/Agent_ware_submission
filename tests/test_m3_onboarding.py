@@ -101,14 +101,17 @@ def test_approve_applies_config_version_and_acks():
 
 # ---- criterion 3: webhook retry (same MessageSid) is idempotent -----------------------------
 def test_duplicate_webhook_builds_no_second_draft_or_reply():
-    tb = make_toolbox(braids_16000())
+    # exec-p2: the replay guard is the router's message claim, so the replay goes through owner_commands
+    from backoffice.contracts.llm_steps import OwnerIntent
+    from backoffice.core.owner_commands import handle_owner_message as route
+    tb = make_toolbox({**braids_16000(), OwnerIntent: OwnerIntent(kind="setup_change", confidence=0.9)})
     msg = inbound("Braids are now 16,000 for 2 hours", message_id="SM-dup")
-    handle_owner_message(msg, tb)
-    handle_owner_message(msg, tb)
+    route(msg, tb)
+    route(msg, tb)
 
     assert len(tb.store.list_approvals()) == 1
     assert len(tb.owner_fake.alerts) == 1
-    assert decisions(tb, "SM-dup")[-1] == "config_ignored"
+    assert decisions(tb, "SM-dup")[-1] == "config_approval_sent"  # the replay added no row
     assert tb.store.get_config() is None
     assert tb.store.list_config_versions() == []
 

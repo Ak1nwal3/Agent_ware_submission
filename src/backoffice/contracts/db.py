@@ -99,6 +99,35 @@ class OwnerQueuedMessage(BaseModel):
     delivered_at: datetime | None = None
 
 
+OutboxStatus = Literal["pending", "running", "done", "failed", "queued"]
+
+
+class OutboxStep(BaseModel):
+    name: str
+    state: Literal["running", "done"]
+    value: Any = None  # JSON-safe: event id, message id, sheet ref, old start/end, before-config...
+    at: datetime
+
+
+class OutboxEntry(BaseModel):
+    """One keyed side-effecting action (exec-p2). `action_json` is the exact validated Action (empty for an
+    owner message claim). `result` is the final ActionOutcome dump; `result["stuck"]` names a step that was
+    left running with an external send."""
+    key: str  # sha256 hex, primary key
+    kind: str
+    origin: str
+    input_id: str = ""
+    action_json: str = ""
+    status: OutboxStatus = "pending"
+    step: str = ""  # step in progress, else the last step done
+    steps: list[OutboxStep] = Field(default_factory=list)
+    result: dict[str, Any] = Field(default_factory=dict)
+    attempts: int = 0
+    runner: str = ""  # process id that holds `running`
+    created_at: datetime
+    updated_at: datetime
+
+
 class Store(Protocol):
     """Everything persistent. Single implementation: store/ (SQLite). Tests may use an in-memory one."""
     # audit. append_audit MUST apply redact_secrets to input/decision/tool_called/result/reason BEFORE
@@ -181,6 +210,20 @@ class Store(Protocol):
         clients cleared. Used when the Google account changes so old row numbers are not written into
         the new spreadsheet."""
         ...
+    # outbox (exec-p2). Never delete rows: they are the idempotency record. Redact result/steps before storing.
+    def outbox_claim(self, entry: OutboxEntry, runner: str) -> tuple[OutboxEntry, bool]:
+        """Atomic (one transaction). Returns (row, claimed).
+        no row                -> insert `entry` as running, attempts=1, runner=runner      -> (row, True)
+        done                  -> (row, False)                       # replay
+        running, same runner  -> (row, False)                       # live elsewhere in this process
+        running, other runner -> takeover: runner=runner, attempts+1 -> (row, True)  # interrupted run
+        pending|failed|queued -> running, attempts+1, runner=runner  -> (row, True)
+        Stored action_json/steps are returned untouched: the first writer's action wins."""
+        ...
+    def outbox_save(self, e: OutboxEntry) -> None: ...  # UPDATE by key; KeyError if missing
+    def outbox_get(self, key: str) -> OutboxEntry | None: ...
+    def outbox_list(self, status: str | None = None, limit: int = 200) -> list[OutboxEntry]: ...  # newest first
+    def get_booking(self, booking_id: int) -> Booking | None: ...
     # config versions (undo)
     def add_config_version(self, v: ConfigVersion) -> int: ...
     def get_config_version(self, version_id: int) -> ConfigVersion | None: ...

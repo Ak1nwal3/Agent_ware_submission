@@ -58,10 +58,11 @@ def _mark_leftover_drafts_edited(tools: Toolbox, keep_id: int | None, now) -> No
             pass
 
 
-def _run(tools: Toolbox, args: ConfigChangeArgs, cfg: BusinessConfig, **extra):
+def _run(tools: Toolbox, args: ConfigChangeArgs):
+    """cfg, approval and the undone version are re-read from the Store by the executor (exec-p2)."""
+    iid = f"approval:{args.draft_id}" if args.op == "apply" else f"undo:{args.version_id}"
     return execute(Action(kind="config_change", origin="onboarding", provenance="owner:confirmed-draft",
-                          input_id=f"config:{args.draft_id or 'undo'}", args=args), tools,
-                   extra={"cfg": cfg, **extra})
+                          input_id=iid, args=args), tools)
 
 
 def _fail(o) -> str:
@@ -73,7 +74,7 @@ def approve(approval: Approval, tools: Toolbox) -> ApplyOutcome:
     number = draft_number(approval)
     cfg = current_config(tools)
     now = tools.clock.now()
-    o = _run(tools, ConfigChangeArgs(op="apply", draft_id=approval.id), cfg, approval=approval)
+    o = _run(tools, ConfigChangeArgs(op="apply", draft_id=approval.id))
     if o.status != "done":
         reason = _fail(o)
         return ApplyOutcome(False, f"I couldn't apply draft {number} ({reason}). Nothing was changed. "
@@ -96,7 +97,7 @@ def undo(tools: Toolbox) -> ApplyOutcome:
     if not versions:
         return ApplyOutcome(True, "There is nothing to undo.", cfg, "no_versions")
     last = versions[-1]
-    o = _run(tools, ConfigChangeArgs(op="undo", version_id=last.id), cfg, last=last)
+    o = _run(tools, ConfigChangeArgs(op="undo", version_id=last.id))
     if o.status != "done":
         return ApplyOutcome(False, f"I couldn't undo that ({_fail(o)}). Nothing was changed.", None, _fail(o))
     return ApplyOutcome(True, f"Undone: version {last.id} rolled back. Saved as version {o.result['version_id']}.",

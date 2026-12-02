@@ -18,7 +18,7 @@ from .decide import decide
 from .safety import inspect_untrusted, redact_secrets
 from .scheduling import (choose_slot, is_day_only, local, render_booking_email, render_clarify_email,
                          render_holding_email, render_offer_question)
-from .executor import run_self_check
+from .executor import resume_unfinished, run_self_check
 
 
 def process_input(item: InboundItem, tools: Toolbox) -> PipelineResult:
@@ -39,7 +39,33 @@ def process_input(item: InboundItem, tools: Toolbox) -> PipelineResult:
         return res
 
 
+def _resume(item: InboundItem, tools: Toolbox) -> PipelineResult | None:
+    """Resume, don't re-decide: an unfinished outbox row for this input already holds the decided Action. Re-running
+    classify/decide would see our own calendar event as a taken slot. No LLM call. None = nothing to resume."""
+    ctx = A.Ctx(item, tools)
+    got = resume_unfinished(tools, item.id, ctx)
+    if got is None:
+        return None
+    rows, outs = got
+    ok = all(o.status == "done" for o in outs)
+    if ok and any(r.kind == "book" for r in rows):
+        try:
+            A._label(ctx, "backoffice/booking")
+            A._mark_handled(ctx)
+        except Exception:
+            pass
+    detail = "resumed interrupted run: " + ", ".join(f"{r.kind}:{o.status}" for r, o in zip(rows, outs))
+    retry = any(o.status == "refused" and o.reasons[:1] in (["in_progress"], ["paused"], ["rate_limited"]) for o in outs)
+    result = ActResult(outcome="acted" if ok else "paused" if retry else "failed", detail=detail)  # paused = next poll retries
+    audit(tools, item, f"outcome:{result.outcome}", "", detail, "resumed from the outbox; no re-decision", ())
+    return PipelineResult(input_id=item.id, classification=Classification.unclear("resumed"),
+                          decision=Decision.unclear("resumed"), act=result, outbound=ctx.outbound,
+                          owner_alert=ctx.owner_alert)
+
+
 def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
+    if (resumed := _resume(item, tools)) is not None:
+        return resumed
     cfg = tools.config
     clean, flags = inspect_untrusted(item.body_html or item.body_text)
     subj, sflags = inspect_untrusted(item.subject)

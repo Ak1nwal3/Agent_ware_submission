@@ -299,10 +299,14 @@
   });
 
   /* ---------- decide (approve / edit / reject) ---------- */
+  var NONCES = {};  /* one nonce per approval and choice per page load: a double tap shares a key */
   function decide(id, choice, text) {
-    var body = { choice: choice };
+    var nk = id + ":" + choice;
+    NONCES[nk] = NONCES[nk] || Math.random().toString(36).slice(2) + Date.now().toString(36);
+    var body = { choice: choice, nonce: NONCES[nk] };
     if (choice === "edit") { body.text = text; }
     return call("POST", "/api/app/approvals/" + encodeURIComponent(String(id)) + "/decide", body).then(function (res) {
+      delete NONCES[nk];
       if (good(res) && res.data.ok) { toast(res.data.message || "Done."); return true; }
       if (res.status === 403) { toast("Approving works only on this computer. Use Telegram to approve from elsewhere."); return false; }
       toast(say409(res));

@@ -23,7 +23,7 @@ from .scheduling import clean_name, local
 def _send(ctx: Ctx, subject: str, body: str, reason: str, *, reply_type: str = "answer",
           check: SelfCheckResult | None = None, items=(), slot=None) -> Any:
     it = ctx.item  # recipient is ALWAYS the header sender (rule 3)
-    o = X.execute(Action(kind="send_reply", origin=ctx.origin, provenance=f"gmail:{it.id}", input_id=it.id,
+    o = X.execute(Action(kind="send_reply", origin=ctx.origin, provenance=f"gmail:{it.id}", input_id=ctx.key_id,
                          args=SendReplyArgs(reply_type=reply_type, to=it.sender, subject=subject, body=body,
                                             thread_id=it.thread_id, line_items=list(items), slot=slot)),
                   ctx.tools, ctx=ctx, check=check, autonomy_decided=True, reason=reason)
@@ -46,9 +46,10 @@ def _mark_handled(ctx: Ctx) -> None:
 def act_booking(ctx: Ctx, svc: Service, slot: tuple[datetime, datetime], subject: str, body: str,
                 client_name: str | None, notify: bool = True, check: SelfCheckResult | None = None) -> ActResult:
     t, it = ctx.tools, ctx.item
-    o = X.execute(Action(kind="book", origin=ctx.origin, provenance=f"gmail:{it.id}", input_id=it.id,
+    o = X.execute(Action(kind="book", origin=ctx.origin, provenance=f"gmail:{it.id}", input_id=ctx.key_id,
                          args=BookArgs(service=svc.name, start=slot[0], end=slot[1], client_name=client_name,
-                                       subject=subject, body=body, notify=notify)),
+                                       subject=subject, body=body, notify=notify, to=it.sender,
+                                       thread_id=it.thread_id, client_id=ctx.client_id or None)),
                   t, ctx=ctx, check=check, autonomy_decided=True)
     if (r := o.result.get("act")) is not None:
         return r
@@ -56,17 +57,7 @@ def act_booking(ctx: Ctx, svc: Service, slot: tuple[datetime, datetime], subject
     eid = o.result["event_id"]
     _label(ctx, "backoffice/booking")
     _mark_handled(ctx)
-    try:
-        t.store.add_booking(Booking(client_id=ctx.client_id, service=svc.name, start=slot[0], end=slot[1],
-                                    calendar_event_id=str(eid)))
-        audit(t, it, "tool_call", "store.add_booking", "ok", "record booking", ctx.flags)
-    except Exception as e:
-        audit(t, it, "tool_error", "store.add_booking", str(e), "record booking", ctx.flags)
-        ctx.alert(f"Booking for {ctx.who} was made and emailed but could not be recorded (event {eid}).")
-    n = clean_name(client_name)
-    if n == "there":  # fall back to the From display name; still untrusted data, only reaches a cell via the formula guard
-        n = clean_name(parseaddr(it.sender)[0])
-    sync_client_row(ctx, ctx.client_id, "" if n == "there" else n)
+    # the booking row and the Clients-sheet row are executor steps (store_booking, sheets_sync)
     try:  # a booked client's open quote is won: stops chasing and feeds the weekly count
         for q in t.store.list_quotes("sent"):
             if q.client_id == ctx.client_id and ctx.client_id:
@@ -115,7 +106,7 @@ def sync_client_row(ctx: Ctx, client_id: int | None, name: str = "") -> None:
 
 
 def _sheet(ctx: Ctx, args: SheetsRowArgs, reason: str = "sync client row"):
-    return X.execute(Action(kind="sheets_row", origin=ctx.origin, input_id=ctx.item.id, args=args), ctx.tools,
+    return X.execute(Action(kind="sheets_row", origin=ctx.origin, input_id=ctx.key_id, args=args), ctx.tools,
                      ctx=ctx, autonomy_decided=True, reason=reason)
 
 

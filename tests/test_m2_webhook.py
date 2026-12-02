@@ -88,6 +88,9 @@ def test_duplicate_delivery_sends_one_customer_email(env):
     aid = pending_booking_approval(tb)
     f = owner_form(f"{aid} 1")
     assert post_signed(c, f).status_code == 200 and post_signed(c, f).status_code == 200
+    assert len(tb.mail.sent) == 1  # exec-p2: the same message id is dropped by the message claim
+    # a NEW message (new id) asking again still gets the "already approved" answer, no second effect
+    assert post_signed(c, owner_form(f"{aid} 1", sid="SM2")).status_code == 200
     assert len(tb.mail.sent) == 1 and any("already approved" in b for b in send.bodies)
 
 

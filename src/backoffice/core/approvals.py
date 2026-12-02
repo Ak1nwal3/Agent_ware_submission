@@ -16,6 +16,7 @@ from .audit import audit
 from .blocked import STALE_KEY, STALE_TEXT, blocked_text, calendar_hold, is_pause_like
 from .scheduling import (choose_slot, is_day_only, local, render_booking_email, render_clarify_email,
                          render_offer_question, render_owner_reply_email, render_slot_declined_email)
+from . import executor as X
 from .executor import run_self_check
 
 
@@ -44,7 +45,10 @@ def execute_approval(approval: Approval, tools: Toolbox, edit_text: str | None =
         _stale_audit(approval, tools, "owner_approve_refused")
         return ActResult(outcome="failed", detail=STALE_TEXT)
     try:
-        return _execute(approval, tools, edit_text)
+        r = _execute(approval, tools, edit_text)
+        if r.outcome == "paused" and r.detail == X._LIMIT:  # rate limit: the approval stays pending, not "paused"
+            return ActResult(outcome="failed", detail=r.detail)
+        return r
     except ActionBlocked as b:  # a service was switched off / not connected before or between tool calls
         if calendar_hold(b.reason):
             return ActResult(outcome="failed", detail=blocked_text(b.reason) + " Switch it on, then approve again.")
@@ -64,11 +68,21 @@ def _execute(ap: Approval, tools: Toolbox, edit_text: str | None) -> ActResult:
     sender = p.get("sender") or ""
     item = InboundItem(id=p.get("message_id") or ap.input_id, source="email", sender=sender,
                        subject=p.get("subject", ""), thread_id=p.get("thread_id"), received_at=tools.clock.now())
-    ctx = A.Ctx(item, tools, flags=list(p.get("flags", [])), origin="owner")
+    ctx = A.Ctx(item, tools, flags=list(p.get("flags", [])), origin="owner", input_id=f"approval:{ap.id}")
     tag = f"{'owner_edited' if edit_text is not None else 'owner_approved'}:{ap.id}"
     audit(tools, item, tag, "", f"proposed={p.get('proposed')}", "owner decision", ctx.flags)
     if not sender:
         return ActResult(outcome="failed", detail="approval has no stored sender")
+
+    if (got := X.resume_unfinished(tools, ctx.key_id, ctx)) is not None:  # crashed earlier run: resume, never re-decide
+        ok = all(o.status == "done" for o in got[1])
+        if not ok and any(o.status == "refused" and o.reasons[:1] == ["in_progress"] for o in got[1]):
+            return ActResult(outcome="failed", detail="Still finishing an earlier attempt, try again in a few minutes.")
+        if not ok and any(o.status == "refused" and o.reasons[:1] in (["paused"], ["rate_limited"]) for o in got[1]):
+            return ActResult(outcome="paused", detail="Held for now; reply to this approval again to finish it.")
+        note = " Your edit was not sent." if ok and edit_text is not None else ""
+        return ActResult(outcome="acted" if ok else "failed",
+                         detail=("Resumed the interrupted action." + note) if ok else "The interrupted action could not be finished.")
 
     if edit_text is not None:
         subject, body = render_owner_reply_email(cfg, edit_text)
@@ -160,7 +174,7 @@ def reject_approval(ap: Approval, tools: Toolbox) -> ActResult:
         sender = p.get("sender") or ""
         item = InboundItem(id=p.get("message_id") or ap.input_id, source="email", sender=sender,
                            subject=p.get("subject", ""), thread_id=p.get("thread_id"), received_at=tools.clock.now())
-        ctx = A.Ctx(item, tools, flags=list(p.get("flags", [])), origin="owner")
+        ctx = A.Ctx(item, tools, flags=list(p.get("flags", [])), origin="owner", input_id=f"approval:{ap.id}")
         audit(tools, item, f"owner_rejected:{ap.id}", "", "picked slot declined", "owner decision", ctx.flags)
         st = _dt(p.get("requested_start"))
         if not sender or st is None:

@@ -17,6 +17,7 @@ import httpx
 from ..contracts.db import OwnerQueuedMessage
 from ..contracts.tools import Button, MediaItem, OwnerInbound, SendResult
 from ..core.safety import redact_secrets
+from .queue_delivery import deliver_queued
 
 log = logging.getLogger("backoffice.telegram")
 for _n in ("httpx", "httpcore"):  # their INFO lines contain request URLs = the bot token
@@ -157,14 +158,7 @@ class TelegramOwnerChannel:
         return SendResult(status="queued")
 
     def deliver_queue(self) -> int:
-        n = 0
-        for m in self._store.pending_owner_messages():
-            left, _ = self._send_chunks(split_message(m.body), None)
-            if left:
-                break  # keep order; remainder is retried next time (a partial may repeat, never drops)
-            self._store.mark_owner_message_delivered(m.id, self._clock.now())
-            n += 1
-        return n
+        return deliver_queued(self._store, self._clock, lambda b: not self._send_chunks(split_message(b), None)[0])
 
     def _media(self, file_id: str, ctype: str) -> list[MediaItem]:
         try:

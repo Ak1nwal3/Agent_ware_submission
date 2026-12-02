@@ -256,15 +256,19 @@ def test_reminder_flag_write_failure_still_sends_once_and_dedupes(monkeypatch):
     def boom(booking):
         raise RuntimeError("db write failed")
 
+    real = tb.store.update_booking
     monkeypatch.setattr(tb.store, "update_booking", boom)
     assert run_due(tb, NOW) == [f"reminder:{b.id}"]
     assert len(tb.mail.sent) == 1
     assert stored_booking(tb).reminder_sent is False          # the flag write failed
     assert any(r.decision == "job_reminder_sent" for r in tb.store.audit_rows(f"job:reminder:{b.id}"))
 
-    assert run_due(tb, NOW) == []
-    assert len(tb.mail.sent) == 1                              # warned by the sent-audit row
-    assert any(r.decision == "job_reminder_skipped" for r in tb.store.audit_rows(f"job:reminder:{b.id}"))
+    # exec-p2: the replay finds the outbox row done, returns acted, heals the flag and sends nothing more
+    monkeypatch.setattr(tb.store, "update_booking", real)
+    assert run_due(tb, NOW) == [f"reminder:{b.id}"]
+    assert len(tb.mail.sent) == 1
+    assert stored_booking(tb).reminder_sent is True
+    assert run_due(tb, NOW) == [] and len(tb.mail.sent) == 1
 
 
 def test_followup_counter_write_failure_still_sends_once_and_dedupes(monkeypatch):
@@ -273,15 +277,19 @@ def test_followup_counter_write_failure_still_sends_once_and_dedupes(monkeypatch
     def boom(thread):
         raise RuntimeError("db write failed")
 
+    real = tb.store.upsert_thread
     monkeypatch.setattr(tb.store, "upsert_thread", boom)
     assert run_due(tb, NOW) == [f"followup:thread:{t.id}"]
     assert len(tb.mail.sent) == 1
     assert tb.store.get_thread("g-reg").follow_ups_sent == 0   # the counter write failed
     assert any(r.decision == "job_followup_sent" for r in tb.store.audit_rows(f"job:followup:thread:{t.id}"))
 
-    assert run_due(tb, NOW) == []
+    # exec-p2: the replay returns acted, heals the counter and sends nothing more
+    monkeypatch.setattr(tb.store, "upsert_thread", real)
+    assert run_due(tb, NOW) == [f"followup:thread:{t.id}"]
     assert len(tb.mail.sent) == 1
-    assert any(r.decision == "job_followup_skipped" for r in tb.store.audit_rows(f"job:followup:thread:{t.id}"))
+    assert tb.store.get_thread("g-reg").follow_ups_sent == 1
+    assert run_due(tb, NOW) == [] and len(tb.mail.sent) == 1
 
 
 def test_second_followup_at_exactly_one_period_is_still_allowed():

@@ -8,6 +8,7 @@ import hmac
 import html
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -407,12 +408,20 @@ def monitor(request: Request):
                    f"<td>{e(r.result)}</td><td>{e(r.reason)}</td><td>{e(','.join(r.flags))}</td></tr>"
                    for r in reversed(st.audit_rows()[-50:]))
     btn = "resume" if paused else "pause"
+    try:
+        from .monitor.views import outbox_attention
+        ob = "".join(f"<tr><td>{e(r['key'])}</td><td>{e(r['kind'])}</td><td>{e(r['input_id'])}</td>"
+                     f"<td>{e(r['status'])}</td><td>{e(r['step'])}</td><td>{e(r['updated_at'])}</td></tr>"
+                     for r in outbox_attention(st, get_toolbox().clock.now())) or "<tr><td colspan=6>none</td></tr>"
+    except Exception:
+        ob = "<tr><td colspan=6>unavailable</td></tr>"
     return (f'<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=5><title>Monitor</title>'
             f'<h1>Back-office agent: {"PAUSED" if paused else "running"}</h1>'
-            f'<form method=post action=/{btn}><button>{btn.title()}</button></form>'
+            f'<form method=post action=/{btn}?nonce={secrets.token_hex(8)}><button>{btn.title()}</button></form>'
             f'<form method=post action=/auth/logout><button>Sign out</button></form>'
             f'{badge}'
             f'<h2>Pending approvals</h2><table border=1><tr><th>id<th>action<th>why</tr>{appr}</table>'
+            f'<h2>Outbox: stuck or unconfirmed</h2><table border=1><tr><th>key<th>kind<th>input<th>state<th>step<th>updated</tr>{ob}</table>'
             f'<p>Owner channel: {_channel_label()}</p>'
             f'<h2>Queued owner messages ({_channel_label()})</h2><p>window closed or send failed: delivered when the owner next messages</p><ul>{q}</ul>'
             f'<h2>Recent audit</h2><table border=1><tr><th>time<th>decision<th>tool<th>result<th>why<th>flags</tr>{rows}</table>')
@@ -1070,12 +1079,13 @@ async def api_app_decide(approval_id: str, request: Request):
     if not (approval_id.isascii() and approval_id.isdigit()):
         return _err(404, "not_found", "No such request.")
     try:
-        return await run_in_threadpool(_decide_sync, get_toolbox(), int(approval_id), choice, (text or "").strip())
+        return await run_in_threadpool(_decide_sync, get_toolbox(), int(approval_id), choice, (text or "").strip(),
+                                    body.get("nonce") if isinstance(body.get("nonce"), str) else "")
     except Exception:
         return _err(500, "failed", "Something went wrong. Try again.")
 
 
-def _decide_sync(tools, aid: int, choice: str, text: str):
+def _decide_sync(tools, aid: int, choice: str, text: str, body_nonce: str = ""):
     import uuid
 
     from .contracts.tools import OwnerInbound
@@ -1110,7 +1120,8 @@ def _decide_sync(tools, aid: int, choice: str, text: str):
     tg = _telegram(tools) is not None
     owner = (f"telegram:{cfg.trust.owner_telegram_id}" if cfg.trust.owner_telegram_id is not None else "telegram:web") \
         if tg else (cfg.trust.owner_whatsapp or "whatsapp:web")
-    mid = f"web:{uuid.uuid4().hex}"
+    nonce = body_nonce if re.fullmatch(r"[A-Za-z0-9_-]{8,64}", body_nonce or "") else uuid.uuid4().hex
+    mid = f"web:{nonce}:decide:{aid}"  # same per-render nonce = same key (double tap); a new render gets a new one
     cmd = {"approve": f"{aid} 1", "edit": f"{aid} 2 {text}", "reject": f"{aid} 3"}[choice]
     handle_owner_message(OwnerInbound(message_id=mid, from_number=owner, body=cmd, media=[],
                                       received_at=tools.clock.now(), replied_to_sid=""), tools)
@@ -1349,23 +1360,24 @@ def main(argv=None):
     g.add_argument("--once", action="store_true")
     g.add_argument("--loop", action="store_true")
     args = ap.parse_args(argv)
-    from traces.writer import dump_trace
+    from traces.writer import RunTrace
 
     from .scheduler.poll import run_loop, run_once
     tools = build_toolbox()
+    trace = RunTrace(tools.store)
     _audit_startup(tools)
     if args.once:
         processed, jobs = run_once(tools)
         print(f"processed {processed} message(s)")
         print(f"{len(jobs)} proactive job(s) acted" + (f": {', '.join(jobs)}" if jobs else ""))
-        print("trace:", dump_trace(tools.store))
+        print("trace:", trace.flush())
         return
     import threading
 
     import uvicorn
     threading.Thread(target=lambda: uvicorn.run(app, host="127.0.0.1", port=8000), daemon=True).start()
-    run_loop(tools, on_cycle=lambda: dump_trace(tools.store))
-    dump_trace(tools.store)
+    run_loop(tools, on_cycle=trace.flush)
+    trace.flush()
 
 
 if __name__ == "__main__":

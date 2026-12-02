@@ -240,9 +240,9 @@ def _cancel(ctx: A.Ctx, cls: Classification, ext: Extraction, d: Decision) -> Ou
     chk = _check(ctx, body)
     if not chk.passed:
         return _failed_check(d, chk)
-    o = X.execute(Action(kind="cancel", origin=ctx.origin, provenance=f"gmail:{it.id}", input_id=it.id,
-                         args=CancelArgs(booking_id=b.id or 0, subject=subject, body=body)), t, ctx=ctx, check=chk,
-                  autonomy_decided=True, extra={"booking": b})
+    o = X.execute(Action(kind="cancel", origin=ctx.origin, provenance=f"gmail:{it.id}", input_id=ctx.key_id,
+                         args=CancelArgs(booking_id=b.id or 0, subject=subject, body=body, to=it.sender,
+                                         thread_id=it.thread_id)), t, ctx=ctx, check=chk, autonomy_decided=True)
     if (r := o.result.get("act")) is not None:
         return Out(d, r, chk)
     X.unwrap(o)  # calendar hold: the pipeline turns this into an owner ask, approvals into a retry notice
@@ -292,9 +292,10 @@ def move_booking(ctx: A.Ctx, b: Booking, svc, slot, subject: str, body: str, cli
                  notify: bool = True, check: SelfCheckResult | None = None) -> ActResult:
     """Move the calendar event, update the row, confirm by email. Send fails -> move back once, else tell the owner."""
     t, it, cfg = ctx.tools, ctx.item, ctx.tools.config
-    o = X.execute(Action(kind="reschedule", origin=ctx.origin, provenance=f"gmail:{it.id}", input_id=it.id,
-                         args=RescheduleArgs(booking_id=b.id or 0, start=slot[0], end=slot[1], subject=subject, body=body)),
-                  t, ctx=ctx, check=check, autonomy_decided=True, extra={"booking": b})
+    o = X.execute(Action(kind="reschedule", origin=ctx.origin, provenance=f"gmail:{it.id}", input_id=ctx.key_id,
+                         args=RescheduleArgs(booking_id=b.id or 0, start=slot[0], end=slot[1], subject=subject, body=body,
+                                             to=it.sender, thread_id=it.thread_id)),
+                  t, ctx=ctx, check=check, autonomy_decided=True)
     if (r := o.result.get("act")) is not None:
         return r
     X.unwrap(o)  # calendar hold: nothing was changed, the caller decides

@@ -15,7 +15,8 @@ for _p in (ROOT / "src", ROOT):
         sys.path.insert(0, str(_p))
 
 from backoffice.contracts.config import BusinessConfig, DemoMode  # noqa: E402
-from backoffice.contracts.db import Booking, Client, Document, Quote, Thread  # noqa: E402
+from backoffice.contracts.db import (Booking, Client, Document, OutboxEntry, Quote,  # noqa: E402
+                                     Thread)
 from backoffice.contracts.llm_steps import (Classification, Extraction, ResearchResult,  # noqa: E402
                                             SelfCheckResult)
 from backoffice.contracts.pipeline import CANARY_PATTERN, InboundItem, Toolbox  # noqa: E402
@@ -33,6 +34,24 @@ _ALLOWED_LABELS = set(get_args(MailLabel))
 def load_cfg() -> BusinessConfig:
     return BusinessConfig.model_validate(
         yaml.safe_load((ROOT / "config" / "business.example.yaml").read_text(encoding="utf-8")))
+
+
+class Crash(BaseException):
+    """A process death in a test. The executor must not catch BaseException, so the outbox row stays running."""
+
+
+class FakeOutboxStore(SqliteStore):
+    """The real SqliteStore outbox (incl. the 10 min lease) plus `crash_at=(step_name, state)`: raises Crash instead of
+    persisting that step transition, once (the process dies there)."""
+    def __init__(self, path: str | None = ":memory:"):
+        super().__init__(path)
+        self.crash_at: tuple[str, str] | None = None
+
+    def outbox_save(self, e: OutboxEntry) -> None:
+        if self.crash_at and e.steps and (e.steps[-1].name, e.steps[-1].state) == self.crash_at:
+            self.crash_at = None
+            raise Crash(f"crash at {e.steps[-1].name}:{e.steps[-1].state}")
+        super().outbox_save(e)
 
 
 class FakeClock:

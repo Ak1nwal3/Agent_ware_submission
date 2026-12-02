@@ -14,6 +14,7 @@ import httpx
 from ..contracts.db import OwnerQueuedMessage
 from ..contracts.tools import MediaItem, OwnerInbound, SendResult
 from ..core.safety import redact_secrets
+from .queue_delivery import deliver_queued
 
 log = logging.getLogger("backoffice.twilio")
 MAX_MEDIA = 10 * 1024 * 1024
@@ -92,13 +93,7 @@ class TwilioOwnerChannel:
         return SendResult(status="queued")
 
     def deliver_queue(self) -> int:
-        n = 0
-        for m in self._store.pending_owner_messages():
-            if self._try_send(m.body) is None:
-                break  # keep order: stop at first failure
-            self._store.mark_owner_message_delivered(m.id, self._clock.now())
-            n += 1
-        return n
+        return deliver_queued(self._store, self._clock, lambda b: self._try_send(b) is not None)
 
     def parse_inbound(self, form: dict[str, str]) -> OwnerInbound:
         media = []

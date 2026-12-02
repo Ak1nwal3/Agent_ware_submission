@@ -1,17 +1,21 @@
 """SqliteStore: implements contracts.db.Store. Rows are stored as JSON with a key column for lookups."""
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from ..contracts.config import BusinessConfig, ConfigVersion
-from ..contracts.db import (Approval, AuditRow, Booking, Client, Document, OwnerQueuedMessage,
-                            Quote, Thread)
+from ..contracts.db import (Approval, AuditRow, Booking, Client, Document, OutboxEntry,
+                            OutboxStep, OwnerQueuedMessage, Quote, Thread)
 
 _TABLES = ("audit", "approvals", "owner_queue", "threads", "clients", "bookings", "quotes",
            "documents", "config_versions")
+
+
+_LEASE = timedelta(minutes=10)  # same lease as core sweep_orphans
 
 
 def _redact(s: str) -> str:
@@ -40,6 +44,12 @@ class SqliteStore:
                                  " key TEXT, data TEXT NOT NULL)")
             self._db.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
             self._db.execute("CREATE TABLE IF NOT EXISTS email_sent (at TEXT NOT NULL)")
+            # exec-p2: the whole migration. An old DB gains an empty table; nothing else changes.
+            self._db.execute("CREATE TABLE IF NOT EXISTS outbox (key TEXT PRIMARY KEY, kind TEXT, origin TEXT,"
+                             " input_id TEXT, action_json TEXT, status TEXT, step TEXT, steps TEXT, result TEXT,"
+                             " attempts INTEGER, runner TEXT, created_at TEXT, updated_at TEXT)")
+            self._db.execute("CREATE INDEX IF NOT EXISTS outbox_status ON outbox (status)")
+            self._db.execute("CREATE INDEX IF NOT EXISTS outbox_input ON outbox (input_id)")
             self._db.commit()
 
     # -- helpers
@@ -220,6 +230,106 @@ class SqliteStore:
     def get_client(self, client_id: int) -> Client | None:
         r = self._all("clients", Client, "WHERE id=?", (client_id,))
         return r[0] if r else None
+
+    def get_booking(self, booking_id: int) -> Booking | None:
+        r = self._all("bookings", Booking, "WHERE id=?", (booking_id,))
+        return r[0] if r else None
+
+    # -- outbox (exec-p2): rows are never deleted, they are the idempotency record
+    _OB = "key,kind,origin,input_id,action_json,status,step,steps,result,attempts,runner,created_at,updated_at"
+
+    @staticmethod
+    def _ob_row(r) -> OutboxEntry:
+        return OutboxEntry(key=r[0], kind=r[1], origin=r[2], input_id=r[3], action_json=r[4], status=r[5],
+                           step=r[6], steps=[OutboxStep.model_validate(x) for x in json.loads(r[7] or "[]")],
+                           result=json.loads(r[8] or "{}"), attempts=r[9], runner=r[10],
+                           created_at=datetime.fromisoformat(r[11]), updated_at=datetime.fromisoformat(r[12]))
+
+    @staticmethod
+    def _redact_obj(o):
+        """Redact leaf strings, never the JSON text, so a stored row always parses (rule 13)."""
+        if isinstance(o, str):
+            return _redact(o)
+        if isinstance(o, list):
+            return [SqliteStore._redact_obj(x) for x in o]
+        if isinstance(o, dict):
+            return {k: SqliteStore._redact_obj(v) for k, v in o.items()}
+        return o
+
+    @staticmethod
+    def _ob_vals(e: OutboxEntry) -> tuple:
+        # snapshot_before is what config undo restores from: it stays verbatim (it is config, not a secret store)
+        steps = json.dumps([x.model_dump(mode="json") if x.name == "snapshot_before" else
+                            SqliteStore._redact_obj(x.model_dump(mode="json")) for x in e.steps], default=str)
+        res = json.dumps(SqliteStore._redact_obj(json.loads(json.dumps(e.result, default=str))), default=str)
+        act = e.action_json
+        try:  # free text of owner_notify / docs_append (customer-mail snippets, notes) is redacted
+            a = json.loads(act) if act else None
+            if isinstance(a, dict) and a.get("kind") in ("owner_notify", "docs_append") \
+                    and isinstance(a.get("args"), dict):
+                for f in ("text", "heading"):
+                    if isinstance(a["args"].get(f), str):
+                        a["args"][f] = _redact(a["args"][f])
+                act = json.dumps(a)
+        except ValueError:
+            pass
+        return (e.kind, e.origin, e.input_id, act, e.status, e.step, steps, res, e.attempts,
+                e.runner, e.created_at.isoformat(), e.updated_at.isoformat())
+
+    def outbox_claim(self, entry: OutboxEntry, runner: str) -> tuple[OutboxEntry, bool]:
+        with self._lock:  # one process-wide lock + BEGIN IMMEDIATE (also guards a second process)
+            self._db.commit()
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                r = self._db.execute(f"SELECT {self._OB} FROM outbox WHERE key=?", (entry.key,)).fetchone()
+                if r is None:
+                    row = entry.model_copy(update={"status": "running", "attempts": 1, "runner": runner})
+                    self._db.execute(f"INSERT INTO outbox ({self._OB}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                     (row.key, *self._ob_vals(row)))
+                    claimed = True
+                else:
+                    row = self._ob_row(r)
+                    claimed = not (row.status == "done" or (row.status == "running" and row.runner == runner))
+                    if claimed and row.status == "running" and entry.updated_at - row.updated_at < _LEASE:
+                        claimed = False  # another runner's row is still within its lease: refuse
+                    if claimed:  # pending/failed/queued re-claim, or takeover of an expired running row
+                        row.status, row.runner, row.attempts = "running", runner, row.attempts + 1
+                        self._db.execute("UPDATE outbox SET status=?, runner=?, attempts=?, updated_at=? WHERE key=?",
+                                         (row.status, runner, row.attempts, entry.updated_at.isoformat(), row.key))
+                        row.updated_at = entry.updated_at
+                self._db.commit()
+            except BaseException:
+                self._db.rollback()
+                raise
+        return row, claimed
+
+    def outbox_save(self, e: OutboxEntry) -> None:
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE outbox SET kind=?,origin=?,input_id=?,action_json=?,status=?,step=?,steps=?,result=?,"
+                "attempts=?,runner=?,created_at=?,updated_at=? WHERE key=?", (*self._ob_vals(e), e.key))
+            self._db.commit()
+        if cur.rowcount == 0:
+            raise KeyError(e.key)
+
+    def outbox_get(self, key: str) -> OutboxEntry | None:
+        with self._lock:
+            r = self._db.execute(f"SELECT {self._OB} FROM outbox WHERE key=?", (key,)).fetchone()
+        return self._ob_row(r) if r else None
+
+    def outbox_list(self, status: str | None = None, limit: int = 200) -> list[OutboxEntry]:
+        q, a = f"SELECT {self._OB} FROM outbox", ()
+        if status is not None:  # "!x" means every status except x (keeps the protocol signature)
+            if status.startswith("!"):  # IN (...) so the outbox_status index is used; != cannot
+                from typing import get_args
+                from ..contracts.db import OutboxStatus
+                keep = tuple(s for s in get_args(OutboxStatus) if s != status[1:])
+                q, a = q + f" WHERE status IN ({','.join('?' * len(keep))})", keep
+            else:
+                q, a = q + " WHERE status=?", (status,)
+        with self._lock:
+            rows = self._db.execute(q + " ORDER BY updated_at DESC, rowid DESC LIMIT ?", (*a, limit)).fetchall()
+        return [self._ob_row(r) for r in rows]
 
     def update_booking(self, b: Booking) -> None:
         if b.id is None:

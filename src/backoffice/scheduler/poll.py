@@ -14,10 +14,57 @@ from ..contracts.tools import ActionBlocked
 log = logging.getLogger("poll")
 
 
-def _done(rows) -> bool:
-    """Skip ids already processed, except those whose last final outcome was 'paused' (retry after Resume)."""
+def _done(rows, unfinished: bool = False) -> bool:
+    """Done only with a final outcome other than 'paused'. Audit rows without one count as done only when the
+    outbox has no unfinished row for the message; otherwise it is re-run so the executor resumes or marks it stuck."""
     finals = [r.decision for r in rows if r.decision.startswith("outcome:")]
-    return bool(rows) and (not finals or finals[-1] != "outcome:paused")
+    if not finals:
+        return bool(rows) and not unfinished
+    return finals[-1] != "outcome:paused"
+
+
+MAX_RERUNS = 3  # an input whose outbox rows were claimed more than 1 + MAX_RERUNS times is given up on
+
+
+def _unfinished_inputs(tools) -> tuple[set[str], set[str], set[str]]:
+    """(input_ids to re-run, input_ids given up on, input_ids with a stuck row). A failed+stuck row is FINAL: ANY
+    stuck row makes its input done (never re-run, never re-classified; the owner was already alerted).
+    Running, pending and plain-failed rows are unfinished; their `attempts` count the re-runs.
+    A store without an outbox (minimal fake) has none."""
+    try:
+        rows = [e for e in tools.store.outbox_list("!done", 100000) if e.input_id]
+    except Exception:
+        return set(), set(), set()
+    unfinished, capped, stuck = set(), set(), set()
+    for e in rows:
+        if e.status == "failed" and e.result.get("stuck"):
+            stuck.add(e.input_id)
+        if e.status == "done" or (e.status == "failed" and e.result.get("stuck")):
+            continue
+        (capped if e.attempts > MAX_RERUNS else unfinished).add(e.input_id)
+    return unfinished - capped - stuck, capped - stuck, stuck
+
+
+def _alert_capped(tools, m) -> None:
+    try:
+        from ..core import executor
+        executor.notify_owner(
+            tools, f"I gave up on the email \"{m.subject}\" (id {m.id}) after {MAX_RERUNS} re-runs; it needs you. "
+            "If the outbox row shows a done create_event, a calendar event may exist without a confirmation email.",
+            origin="scheduler", purpose="alert", reason="input capped", swallow=True)
+    except Exception:
+        log.exception("capped alert failed")
+
+
+def _sweep(tools) -> None:
+    """Mark orphaned running rows stuck and alert once. Never breaks a tick."""
+    try:
+        from ..core import executor
+        fn = getattr(executor, "sweep_orphans", None)  # core-builder adds it; absent = no-op
+        if fn:
+            fn(tools)
+    except Exception:
+        log.exception("sweep_orphans failed")
 
 
 def _kv_get(tools, key: str) -> str:
@@ -61,6 +108,7 @@ def poll_once(tools: Toolbox) -> int:
     if tools.store.is_paused():
         return 0
     done = 0
+    _sweep(tools)
     try:
         msgs = tools.gmail.list_unread(20)
     except ActionBlocked as b:
@@ -68,9 +116,19 @@ def poll_once(tools: Toolbox) -> int:
         return 0
     if _kv_get(tools, "poll_skip"):
         _kv_set(tools, "poll_skip", "")
+    unfinished, capped, stuck = _unfinished_inputs(tools)
     for m in msgs:
         try:
-            if _done(tools.store.audit_rows(m.id)):  # idempotent
+            if m.id in stuck:
+                continue
+            if m.id in capped:  # no progress after MAX_RERUNS re-runs: stop, say so once (monitor card shows it too)
+                if not _kv_get(tools, f"rerun_capped:{m.id}"):
+                    _kv_set(tools, f"rerun_capped:{m.id}", "1")
+                    _audit_once(tools, m.id, "rerun_capped", "poll", f"gave up after {MAX_RERUNS} re-runs",
+                                "no progress; needs the owner", m.subject)
+                    _alert_capped(tools, m)
+                continue
+            if _done(tools.store.audit_rows(m.id), m.id in unfinished):  # idempotent
                 continue
             item = InboundItem(id=m.id, source="email", sender=m.sender, subject=m.subject,
                                body_text=m.body_text, body_html=m.body_html,
@@ -120,6 +178,7 @@ def run_loop(tools: Toolbox, every_seconds: int | None = None, on_cycle=None) ->
     from .jobs import run_due
 
     every = every_seconds or tick_seconds()
+    _sweep(tools)  # startup: a previous runner may have died mid-action
 
     def job():
         run_tick(tools)  # poll errors are logged inside

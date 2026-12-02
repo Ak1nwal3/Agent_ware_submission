@@ -24,7 +24,7 @@ ADA = "ada@example.org"
 
 def reply(tb, body=None, to=ADA, rt="clarify", **kw):
     body = f"Hello Ada, thanks for writing.\n{tb.config.ai_disclosure}" if body is None else body
-    return Action(kind="send_reply", origin="email",
+    return Action(kind="send_reply", origin="email", input_id="m1",
                   args=SendReplyArgs(reply_type=rt, to=to, subject="Re", body=body, **kw))
 
 
@@ -34,7 +34,7 @@ def run(tb, a, **kw):
 
 
 def book_action(tb):
-    return Action(kind="book", origin="email", args=BookArgs(
+    return Action(kind="book", origin="email", input_id="m1", args=BookArgs(
         service="Haircut", start=NOW + timedelta(days=1), end=NOW + timedelta(days=1, minutes=45),
         client_name="Ada", subject="Booked", body=f"Booked.\n{tb.config.ai_disclosure}"))
 
@@ -89,7 +89,7 @@ def test_app_and_apply_have_zero_matches(rel):
 @pytest.mark.parametrize("make", [
     lambda tb: reply(tb),
     lambda tb: book_action(tb),
-    lambda tb: Action(kind="email_customers_batch", origin="owner", args=EmailCustomersBatchArgs(
+    lambda tb: Action(kind="email_customers_batch", origin="owner", input_id="m1", args=EmailCustomersBatchArgs(
         recipients=[ADA], subject="s", body=f"Hi\n{tb.config.ai_disclosure}")),
 ], ids=["send_reply", "book", "batch"])
 def test_paused_refuses_every_send_kind_and_calls_no_tool(make):
@@ -104,7 +104,7 @@ def test_paused_refuses_every_send_kind_and_calls_no_tool(make):
 def test_paused_mailbox_is_refused_and_makes_no_tool_call():
     tb = make_toolbox()
     tb.store.set_paused(True)
-    o = run(tb, Action(kind="mailbox", origin="email",
+    o = run(tb, Action(kind="mailbox", origin="email", input_id="m1",
                        args=MailboxArgs(message_id="m1", label="backoffice/booking", mark_read=True)))
     assert tb.calls == []
     assert o.status == "refused" and "paused" in o.reasons  # plan criterion 3: every pause_blocked kind
@@ -223,14 +223,17 @@ def test_execute_audit_row_written_without_body_and_owner_notify_has_none():
     rows = [r for r in tb.store.audit_rows("m1") if r.decision.startswith("execute:")]
     assert [r.decision for r in rows] == ["execute:send_reply:done"]
     assert "Hello Ada" not in rows[0].result and "origin=email" in rows[0].result
-    run(tb, Action(kind="owner_notify", origin="email", args=OwnerNotifyArgs(text="x")))
-    assert len([r for r in tb.store.audit_rows("m1") if r.decision.startswith("execute:")]) == 1
+    run(tb, Action(kind="owner_notify", origin="email", input_id="m1", args=OwnerNotifyArgs(text="x")))
+    # exec-p2: owner_notify with an input_id now writes its own execute row too (body still omitted)
+    rows = [r for r in tb.store.audit_rows("m1") if r.decision.startswith("execute:")]
+    assert [r.decision for r in rows] == ["execute:send_reply:done", "execute:owner_notify:done"]
+    assert "chars=1" in rows[1].result and "text=" not in rows[1].result
 
 
 def test_no_secrets_in_execute_audit_rows():
     tb = make_toolbox()
     secret = "sk-test1234567890abcdef"
-    run(tb, Action(kind="sheets_row", origin="email", args=SheetsRowArgs(tab="T", row=["a", secret])))
+    run(tb, Action(kind="sheets_row", origin="email", input_id="m1", args=SheetsRowArgs(tab="T", row=["a", secret])))
     rows = tb.store.audit_rows("m1")
     assert rows and secret not in " ".join(r.input + r.result + r.reason + r.decision + r.tool_called for r in rows)
 
@@ -281,11 +284,11 @@ def _pending_draft():
 
 
 def _apply(tb, approval, draft_id):
-    from backoffice.onboarding.apply import current_config
     return X.execute(Action(kind="config_change", origin="onboarding", provenance="owner:confirmed-draft",
+                            input_id="w1",
                             args=__import__("backoffice.contracts.actions", fromlist=["x"]).ConfigChangeArgs(
                                 op="apply", draft_id=draft_id)),
-                     tb, extra={"cfg": current_config(tb), "approval": approval})
+                     tb)
 
 
 def test_config_apply_refuses_wrong_draft_id_and_non_pending():

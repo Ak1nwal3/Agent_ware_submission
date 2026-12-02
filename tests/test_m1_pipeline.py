@@ -185,8 +185,10 @@ def test_rate_limit_blocks_send_and_rolls_back():
     for _ in range(tb.config.email_rate_limit_per_hour):
         tb.store.record_email_sent(NOW - timedelta(minutes=10))
     r = run(tb)
-    assert r.act.outcome == "failed" and tb.mail.sent == [] and tb.cal.events == {}
-    assert tb.owner_fake.alerts and len(tb.tool_calls("calendar.cancel_event")) == 1
+    # exec-p2 NIT 4: a pre-check, so nothing is created and nothing is rolled back; no alert for a rate limit
+    assert r.act.outcome == "paused" and tb.mail.sent == [] and tb.cal.events == {}
+    assert tb.tool_calls("calendar.create_event") == [] and tb.tool_calls("calendar.cancel_event") == []
+    assert tb.owner_fake.alerts == []
 
 
 # 12

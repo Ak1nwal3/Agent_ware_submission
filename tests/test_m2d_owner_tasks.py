@@ -523,21 +523,24 @@ def test_19_rate_limit_sends_ten_creates_remainder_continue_after_window():
     preview(tb)
     out = joined(say(tb, "yes"))
     assert len(tb.mail.sent) == 10 and "14 waiting" in out and "*continue*" in out
+    # exec-p2: on a stop the SAME approval stays pending (no remainder approval); the outbox skips what was sent
     rest = [a for a in tb.store.list_approvals("pending") if a.kind == "owner_task"]
-    assert len(rest) == 1 and len(rest[0].payload["recipients"]) == 14
-    assert "Nothing sent" in joined(say(tb, "continue"))  # same hour: nothing goes out, task stays pending
+    assert len(rest) == 1 and len(rest[0].payload["recipients"]) == 24
+    again = joined(say(tb, "continue"))  # same hour: nothing more goes out, the task stays pending
+    assert "Nothing sent" in again and "10 sent earlier, 14 waiting" in again  # N3: replays are not new sends
     assert len(tb.mail.sent) == 10 and dec(tb, rest[0].id) == "pending"
     tb.clock._now += timedelta(minutes=61)
     assert "Which task?" in joined(say(tb, "continue"))  # focus went stale: never guess
     say(tb, "pending")
     say(tb, "continue")
-    assert len(tb.mail.sent) == 20 and len({m["to"] for m in tb.mail.sent}) == 20
+    assert len(tb.mail.sent) == 20 and len({m["to"] for m in tb.mail.sent}) == 20  # only the rest, no repeats
     nxt = [a for a in tb.store.list_approvals("pending") if a.kind == "owner_task"]
-    assert len(nxt) == 1 and len(nxt[0].payload["recipients"]) == 4
+    assert len(nxt) == 1 and nxt[0].id == rest[0].id
     tb.clock._now += timedelta(minutes=61)
     say(tb, "pending")
     say(tb, "continue")
-    assert len({m["to"] for m in tb.mail.sent}) == 24 and tb.store.list_approvals("pending") == []
+    assert len(tb.mail.sent) == 24 and len({m["to"] for m in tb.mail.sent}) == 24
+    assert tb.store.list_approvals("pending") == [] and dec(tb, rest[0].id) == "approved"
 
 
 def test_20_paused_sends_nothing_task_stays_pending_resume_then_yes_works():
@@ -635,8 +638,11 @@ def test_b1_replayed_continue_sends_no_second_batch_and_replayed_id_reply_says_a
     tb2 = make_toolbox()
     a1, a2, _ = three(tb2)
     say(tb2, f"{a1} 1", mid="SMid")
-    assert "already approved" in joined(say(tb2, f"{a1} 1", mid="SMid"))
-    assert dec(tb2, a2) == "pending"
+    n = len(tb2.mail.sent)
+    say(tb2, f"{a1} 1", mid="SMid")  # exec-p2: the same message id is dropped by the message claim
+    assert len(tb2.mail.sent) == n and dec(tb2, a2) == "pending"
+    assert "already approved" in joined(say(tb2, f"{a1} 1", mid="SMid2"))  # a new message still gets the answer
+    assert len(tb2.mail.sent) == n and dec(tb2, a2) == "pending"
 
 
 def test_nit1_execute_skips_recipients_already_sent_in_a_previous_run():
@@ -724,7 +730,11 @@ def test_replayed_explicit_id_reply_still_says_already_approved():
     tb = make_toolbox()
     a1, a2, _ = three(tb)
     say(tb, f"{a1} 1", mid="SMx")
-    assert "already approved" in joined(say(tb, f"{a1} 1", mid="SMx")) and dec(tb, a2) == "pending"
+    n = len(tb.mail.sent)
+    say(tb, f"{a1} 1", mid="SMx")  # exec-p2: a webhook replay of the same message id is dropped by the claim
+    assert len(tb.mail.sent) == n
+    assert "already approved" in joined(say(tb, f"{a1} 1", mid="SMy")) and dec(tb, a2) == "pending"
+    assert len(tb.mail.sent) == n and dec(tb, a2) == "pending"
 
 
 def test_replayed_router_instructions_run_once():

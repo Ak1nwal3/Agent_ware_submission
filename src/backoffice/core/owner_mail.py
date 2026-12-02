@@ -8,10 +8,8 @@ from datetime import timedelta
 
 from backoffice.contracts.actions import Action, EmailCustomersBatchArgs
 from backoffice.contracts.db import Approval
-from backoffice.contracts.gates import check_send
 from backoffice.contracts.llm_steps import ActResult, EmailCustomersPlan
 from backoffice.contracts.pipeline import InboundItem, Toolbox
-from backoffice.contracts.tools import ActionBlocked
 
 from . import act as A
 from . import owner_focus, owner_text as OT
@@ -119,43 +117,28 @@ def execute(ap: Approval, tools: Toolbox) -> ActResult:
     if p.get("service") and svc is None:
         return ActResult(outcome="failed", detail="That service is no longer on your price list.")
     subject, body, items = render(cfg, svc, p.get("note", ""))
-    sent, failed, stop, i = [], [], "", 0
-    for i, to in enumerate(recipients):
-        item = _item(tools, ap.id, to)
-        if any(r.decision == "tool_call" and r.tool_called == "gmail.send" for r in st.audit_rows(item.id)):
-            sent.append(to)  # a crashed earlier run already mailed this one: never send twice
-            continue
-        try:
-            check_send(st, cfg, tools.clock, body)  # explicit gate; the guarded gmail checks again
-            chk = X.run_self_check(item, tools, to=to, body=body, line_items=items)
-            if not chk.passed:
-                stop = "blocked by self-check: " + ("; ".join(chk.issues) or "tone")
-                break
-            X.unwrap(X.execute(Action(kind="email_customers_batch", origin="owner", provenance=f"owner_task:{ap.id}",
-                                      input_id=item.id,
-                                      args=EmailCustomersBatchArgs(recipients=[to], subject=subject, body=body,
-                                                                   line_items=items)),
-                               tools, ctx=A.Ctx(item, tools, origin="owner"), check=chk,
-                               reason="owner-approved customer email"))
-            sent.append(to)
-        except ActionBlocked as b:
-            stop = ("paused" if b.reason == "paused" else "rate limit reached" if b.reason == "rate_limited"
-                    else blocked_text(b.reason))
-            audit(tools, item, "owner_email_customers:blocked", "gmail.send", b.reason, "send gate")
-            break
-        except Exception:
-            failed.append(to)  # logged by Ctx.call, skipped, the rest continue
-    else:
-        i = len(recipients)
-    remaining = recipients[i:] if stop else []
-    if not sent:
-        return ActResult(outcome="paused" if stop == "paused" else "failed",
-                         detail=stop or "no email could be sent")
-    st.decide_approval(ap.id, "approved", tools.clock.now())
-    new_id = None
-    if remaining:
-        new_id = st.add_approval(Approval(kind="owner_task", action_proposed=f"Email {len(remaining)} customers (rest)",
-                                          payload={**p, "recipients": remaining}, reason="owner instruction",
-                                          input_id=ap.input_id, created_at=tools.clock.now()))
-    return ActResult(outcome="acted", approval_id=new_id,
-                     detail=f"{len(sent)}|{len(failed)}|{len(remaining)}|{stop}")
+    item = InboundItem(id=f"approval:{ap.id}", source="whatsapp", subject="owner instruction",
+                       received_at=tools.clock.now())
+    # one batch execute: per-recipient self-check, send gate and outbox row; done recipients replay, so a second
+    # "yes" after a stop sends only the rest (rules 6, 7, 11, 12)
+    o = X.execute(Action(kind="email_customers_batch", origin="owner", provenance=f"owner_task:{ap.id}",
+                         input_id=item.id, args=EmailCustomersBatchArgs(recipients=recipients, subject=subject, body=body,
+                                                                         line_items=items)),
+                  tools, item=item, reason="owner-approved customer email")
+    r = o.result
+    sent, failed, stop = r.get("sent", []), r.get("failed", []), r.get("stop", "")
+    already = r.get("already", [])
+    waiting = len(r.get("blocked", [])) + len(r.get("remaining", []))
+    if stop:
+        codes = {"paused": "paused", "rate_limited": "rate limit reached"}
+        stop = codes.get(stop) or (blocked_text(stop) if stop in ("no_disclosure", "in_progress") or stop.startswith(
+            ("service_off:", "not_connected")) else "blocked by self-check: " + stop)
+        audit(tools, item, "owner_email_customers:blocked", "gmail.send", stop, "send gate")
+    if not sent and not (already and not stop and not failed):  # nothing new went out this time
+        why = stop or "no email could be sent"
+        if already:
+            why += f" ({len(already)} sent earlier, {waiting} waiting)"
+        return ActResult(outcome="paused" if stop == "paused" else "failed", detail=why)
+    if not stop:
+        st.decide_approval(ap.id, "approved", tools.clock.now())  # a stop leaves it pending: "yes" again sends the rest
+    return ActResult(outcome="acted", detail=f"{len(sent)}|{len(failed)}|{waiting}|{stop}")

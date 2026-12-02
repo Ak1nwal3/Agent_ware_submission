@@ -63,7 +63,7 @@ def test_b1_execute_refuses_directly_and_sends_nothing():
     assert tb.store.get_approval(pend[0].id).decision == "pending"
 
 
-def test_b1_continue_for_remaining_recipients_is_a_new_approval_and_works():
+def test_b1_continue_for_remaining_recipients_same_approval_sends_only_the_rest():
     cfg = load_cfg().model_copy(update={"email_rate_limit_per_hour": 10})
     tb = mail_tb([f"c{i}@example.org" for i in range(14)], cfg=cfg)
     _, pend = preview(tb)
@@ -71,13 +71,12 @@ def test_b1_continue_for_remaining_recipients_is_a_new_approval_and_works():
     out = "\n".join(owner_say(tb, "yes"))
     assert len(tb.mail.sent) == 10 and "continue" in out
     rest = [a for a in tb.store.list_approvals("pending") if a.kind == "owner_task"]
-    assert len(rest) == 1 and rest[0].id != first
-    mark_stale(tb, first)  # the old id is on the list; the remainder was created after it
+    assert len(rest) == 1 and rest[0].id == first  # exec-p2: the approval stays pending on a stop, no new one
     tb.clock._now += timedelta(minutes=61)
     owner_say(tb, "pending")
     owner_say(tb, "continue")
-    assert len({m["to"] for m in tb.mail.sent}) == 14
-    assert tb.store.get_approval(rest[0].id).decision == "approved"
+    assert len(tb.mail.sent) == 14 and len({m["to"] for m in tb.mail.sent}) == 14  # only the rest was sent
+    assert tb.store.get_approval(first).decision == "approved"
 
 
 def test_b1_web_decide_route_owner_task_vs_customer_email(w):

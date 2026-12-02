@@ -30,14 +30,6 @@ def route(tools: Toolbox, text: str, task_summary: str = "", open_draft: bool = 
         return OwnerIntent.unclear()
 
 
-def done_before(tools: Toolbox, item: InboundItem, decision: str) -> bool:
-    """Webhook retry guard: the same MessageSid must not repeat a side effect."""
-    try:
-        return item.id.count(":") == 1 and any(r.decision == decision for r in tools.store.audit_rows(item.id))
-    except Exception:
-        return False
-
-
 def _say(tools, text):
     X.notify_owner(tools, text, swallow=True)
 
@@ -50,8 +42,7 @@ def handle(tools: Toolbox, item: InboundItem, intent: OwnerIntent) -> bool:
     if k in ("add_note", "read_notes", "research"):
         return {"add_note": _add_note, "read_notes": _read_notes, "research": _research}[k](tools, item, intent)
     if k == "email_customers":
-        if not done_before(tools, item, "owner_email_customers:planned"):
-            owner_mail.propose(tools, item, intent.plan)
+        owner_mail.propose(tools, item, intent.plan)  # a retried message never gets here: the message claim
         return True
     return False
 
@@ -152,8 +143,6 @@ def _add_note(tools, item, intent) -> bool:
     if tools.docs is None:
         _say(tools, OT.docs_not_ready())
         return True
-    if done_before(tools, item, "owner_note_saved"):
-        return True
     text = OT.safe_text((intent.text or "").strip())
     if not text:
         return False
@@ -195,8 +184,6 @@ def _research(tools, item, intent) -> bool:
         return True
     if tools.store.is_paused():
         _say(tools, OT.research_paused())
-        return True
-    if done_before(tools, item, "owner_research_saved"):
         return True
     fn = getattr(tools.llm, "research", None)
     try:

@@ -34,11 +34,16 @@ _LOCK = threading.Lock()  # one owner command at a time: parallel webhooks must 
 
 
 def handle_owner_message(msg: OwnerInbound, tools: Toolbox) -> None:
+    if not X.claim_message(tools, msg.message_id):  # a Twilio/Telegram/web retry of a message already handled
+        return
+    ok = True
     try:
         with _LOCK:
             _handle(msg, tools)
     except Exception:
+        ok = False
         _say(tools, OT.command_failed())
+    X.finish_message(tools, msg.message_id, ok)
 
 
 def _say(tools: Toolbox, text: str, buttons=None) -> None:
@@ -107,9 +112,8 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
         audit(tools, item, decision, "owner.send", result, reason or "owner command")
 
     if tg and not text and not msg.media:  # Telegram only: failed download, sticker, forward, unknown callback
-        if not (msg.message_id and st.audit_rows(iid)):  # retry of the same update: no second alert
-            log("owner_empty_ignored", "no text, no media", "nothing to act on")
-            _say(tools, OT.unreadable())
+        log("owner_empty_ignored", "no text, no media", "nothing to act on")
+        _say(tools, OT.unreadable())
         return
 
     def menu() -> list:
@@ -173,10 +177,6 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
                 owner_focus.show(tools, rows[0])
             return
 
-    if (_TODAY.match(text) or _SUMMARY.match(text) or _REPORT.match(text)) and not msg.media \
-            and msg.message_id and st.audit_rows(iid):
-        return  # Twilio retry of the same MessageSid: no second report, no second Sheets row
-
     if _TODAY.match(text) and not msg.media:  # fixed text, no LLM, nothing sent to a customer
         rows, pend = _agenda(tools, now)
         log("owner_today", f"{len(rows)} booking(s), {len(pend)} pending", "fixed text, no LLM")
@@ -185,7 +185,7 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
 
     if _SUMMARY.match(text) and not msg.media:
         since = _since(tools, "last_daily_summary_at", now, 1)
-        res = proactive.send_daily_summary(tools, since, now)
+        res = proactive.send_daily_summary(tools, since, now, iid)
         if res.outcome == "acted":
             try:
                 st.set_state("last_daily_summary_at", now.isoformat())
@@ -196,7 +196,7 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
 
     if _REPORT.match(text) and not msg.media:
         since = _since(tools, "last_weekly_report_at", now, 7)
-        res = proactive.send_weekly_report(tools, since, now)
+        res = proactive.send_weekly_report(tools, since, now, iid)
         if res.outcome == "acted":
             try:
                 st.set_state("last_weekly_report_at", now.isoformat())
@@ -310,8 +310,10 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
         r = execute_approval(ap, tools, extra if choice == "2" else None)
         log(f"owner_{'approve' if choice == '1' else 'edit'}:{r.outcome}", f"approval {aid}: {r.detail}", "owner decision")
         if r.outcome == "acted":
-            st.decide_approval(aid, "approved" if choice == "1" else "edited", now)
-            _say(tools, OT.approved(aid, r.detail) if choice == "1" else OT.edited(aid, ap.payload.get("sender", "")))
+            resumed = r.detail.startswith("Resumed")  # a resume overrode the edit: say so, not "reply sent"
+            st.decide_approval(aid, "edited" if choice == "2" and not resumed else "approved", now)
+            _say(tools, OT.edited(aid, ap.payload.get("sender", "")) if choice == "2" and not resumed
+                 else OT.approved(aid, r.detail))
         elif r.outcome == "clarified":  # slot taken meanwhile: customer got new times, this approval is closed
             st.decide_approval(aid, "approved", now)
             _say(tools, OT.reoffered(aid, ap.payload.get("sender", ""), "offered them new times" in r.detail))
@@ -331,8 +333,6 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
         target = (st.get_approval(sid_aid) if sid_aid is not None else None) or owner_focus.current(tools)
     except Exception:
         target = None
-    if msg.message_id and (st.audit_rows(iid) or st.audit_rows(msg.message_id)):
-        return  # replayed MessageSid (onboarding audits under the bare sid): focus has moved on, never act on the next task
     word = "1" if _YES.match(text) else "3" if _NO.match(text) else ""
     if word:
         if target is None:

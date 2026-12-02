@@ -99,20 +99,6 @@ def _classify_media(media: list[MediaItem]) -> tuple[str, str]:
     return kind, ""
 
 
-def _find_by_input(tools: Toolbox, message_id: str) -> Approval | None:
-    """Webhook retries: the same Twilio MessageSid never builds a second draft or version."""
-    if not message_id:
-        return None
-    try:
-        rows = tools.store.list_approvals()
-    except Exception:
-        return None
-    for a in reversed(rows):
-        if a.kind == "config_draft" and a.input_id == message_id:
-            return a
-    return None
-
-
 def _open_draft_text(tools: Toolbox, cfg: BusinessConfig) -> str:
     """Code-built text of the open draft (its changes and questions) so a bare answer has a target."""
     pending = pending_draft(tools.store)
@@ -179,11 +165,6 @@ def _owner_message(inbound: OwnerInbound, tools: Toolbox, item: InboundItem) -> 
           "owner config message", ["unsupported_media"] if problem else [])
     if problem:
         return OnboardingResult(handled=True, reply=_send(tools, UNSUPPORTED_MEDIA))
-
-    duplicate = _find_by_input(tools, inbound.message_id)
-    if duplicate is not None:
-        audit(tools, item, "config_ignored", "", f"draft {duplicate.id}", "duplicate webhook delivery")
-        return OnboardingResult(handled=True, draft_id=duplicate.id)
 
     cfg = current_config(tools)
     source = {"audio": "voice", "images": "photo"}.get(kind, "text")
