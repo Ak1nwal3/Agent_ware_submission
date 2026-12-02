@@ -2,7 +2,9 @@
 
 No FastAPI import. Never calls store.save_config and never calls apply.approve: the only way a staged
 value reaches the live config is the owner's Approve on the owner channel (rule 14). Stored values are
-data (rule 3); error messages are fixed text and never contain the submitted value.
+data (rule 3); error messages are fixed text and never contain the submitted value. The business email is
+never staged: it comes from the linked Google account (kv google_account) at submit time. A staged services
+section may carry "removed": [exact names]; each becomes a {"name","remove":True} change, applied only on Approve.
 """
 from __future__ import annotations
 
@@ -96,24 +98,27 @@ def _check_keys(payload: dict, allowed: set[str], errors: dict) -> None:
 
 def _profile(p: dict) -> dict:
     e: dict[str, str] = {}
-    _check_keys(p, {"business_name", "email", "phone", "address", "signature"}, e)
+    # "email" is still tolerated (old clients) but ignored: the business email comes from the Google account
+    _check_keys(p, {"business_name", "business_type", "email", "phone", "address", "signature"}, e)
     name = _text(p, "business_name", "business_name", e, 1, 80)
-    q = {k: p.get(k, "") for k in ("email", "phone", "address")}  # optional: a missing key is empty
-    email = _text(q, "email", "email", e, 0, 120)
-    if email and "email" not in e and (email.count("@") != 1 or re.search(r"\s", email)
-                                       or email.startswith("@") or email.endswith("@")):
-        e["email"] = "Enter a valid email address or leave it empty."
+    q = {k: p.get(k, "") for k in ("phone", "address")}  # optional: a missing key is empty
     phone = _text(q, "phone", "phone", e, 0, 40)
     address = _text(q, "address", "address", e, 0, 200)
     sig = _text(p, "signature", "signature", e, 1, 500, allow_newline=True)
+    out_type = None
+    if "business_type" in p and p["business_type"] is not None:
+        out_type = _text(p, "business_type", "business_type", e, 0, 60)
     if e:
         raise SectionError(e)
-    return {"business_name": name, "email": email, "phone": phone, "address": address, "signature": sig}
+    out = {"business_name": name, "phone": phone, "address": address, "signature": sig}
+    if out_type:  # missing or empty never wipes the saved value
+        out["business_type"] = out_type
+    return out
 
 
 def _services(p: dict) -> dict:
     e: dict[str, str] = {}
-    _check_keys(p, {"services"}, e)
+    _check_keys(p, {"services", "removed"}, e)
     rows = p.get("services")
     if not isinstance(rows, list):
         e["services"] = "Send a list of services."
@@ -160,6 +165,22 @@ def _services(p: dict) -> dict:
                 else:
                     clean_aliases.append(a.strip())
         out.append({"name": name, "price": price, "duration_min": dur, "aliases": clean_aliases})
+    removed: list[str] = []
+    rem_in = p.get("removed", [])
+    if not isinstance(rem_in, list) or len(rem_in) > 50:
+        e["services.removed"] = "Send at most 50 service names to remove."
+    else:
+        kept = {s["name"].lower() for s in out}
+        seen_rm: set[str] = set()
+        for i, r in enumerate(rem_in):
+            rp = f"services.removed.{i}"
+            if not isinstance(r, str) or not 1 <= len(r.strip()) <= 80 or _bad_chars(r.strip()):
+                e[rp] = "Enter a name of 1 to 80 characters."
+            elif r.strip().lower() in kept:
+                e[rp] = "Keep it or remove it, not both."
+            elif r.strip().lower() not in seen_rm:
+                seen_rm.add(r.strip().lower())
+                removed.append(r.strip())
     if not e:
         try:
             for s in out:
@@ -168,7 +189,7 @@ def _services(p: dict) -> dict:
             e["services"] = "Check the service details."
     if e:
         raise SectionError(e)
-    return {"services": out}
+    return {"services": out, "removed": removed}
 
 
 def _hours(p: dict) -> dict:
@@ -301,6 +322,7 @@ def config_view(tools: Toolbox) -> dict:
     cfg = current_config(tools)
     return {
         "business_name": cfg.business_name,
+        "business_type": cfg.business_type,
         "contact": {"email": cfg.contact.email, "phone": cfg.contact.phone, "address": cfg.contact.address},
         "signature": cfg.signature,
         "timezone": cfg.timezone,
@@ -328,8 +350,19 @@ def _data_of(entry) -> dict | None:
     return entry
 
 
-def changes_from_sections(staged: dict[str, dict], cfg: BusinessConfig) -> list[FieldChange]:
-    """One change per differing field, service and day. Never a protected path, timezone or currency."""
+def _valid_email(v) -> str | None:
+    if not isinstance(v, str):
+        return None
+    v = v.strip().lower()
+    if not v or len(v) > 120 or v.count("@") != 1 or re.search(r"\s", v) or v.startswith("@") or v.endswith("@"):
+        return None
+    return v
+
+
+def changes_from_sections(staged: dict[str, dict], cfg: BusinessConfig,
+                          google_email: str | None = None) -> list[FieldChange]:
+    """One change per differing field, service and day. Never a protected path, timezone or currency.
+    contact.email comes only from google_email (the linked Google account); with none, the current email stays."""
     out: list[FieldChange] = []
 
     def add(path: str, value) -> None:
@@ -341,7 +374,11 @@ def changes_from_sections(staged: dict[str, dict], cfg: BusinessConfig) -> list[
     if d:
         if d.get("business_name") != cfg.business_name:
             add("business_name", d["business_name"])
-        contact = {k: d.get(k, "") for k in ("email", "phone", "address")}
+        bt = d.get("business_type")
+        if isinstance(bt, str) and bt.strip() and bt.strip() != cfg.business_type:
+            add("business_type", bt.strip())
+        contact = {"email": _valid_email(google_email) or cfg.contact.email,
+                   "phone": d.get("phone", ""), "address": d.get("address", "")}
         if contact != {"email": cfg.contact.email, "phone": cfg.contact.phone, "address": cfg.contact.address}:
             add("contact", contact)
         if d.get("signature") != cfg.signature:
@@ -356,6 +393,17 @@ def changes_from_sections(staged: dict[str, dict], cfg: BusinessConfig) -> list[
             if not same:
                 add("services", [{"name": s["name"], "price": s["price"], "duration_min": s["duration_min"],
                                   "aliases": list(s.get("aliases", []))}])
+        kept = {str(s.get("name", "")).lower() for s in d.get("services", []) if isinstance(s, dict)}
+        done_rm: set[str] = set()
+        for name in d.get("removed", []) or []:
+            key = str(name).strip().lower()
+            if not key or key in kept or key in done_rm:
+                continue
+            live = next((x for x in cfg.services if x.name.lower() == key), None)  # exact name, never an alias
+            if live is None:
+                continue  # already gone: skipped
+            done_rm.add(key)
+            add("services", [{"name": live.name, "remove": True}])
     d = _data_of(staged.get("hours"))
     if d:
         for day in DAYS:
@@ -394,9 +442,45 @@ def _read_submit(tools: Toolbox) -> dict | None:
         return None
 
 
-def submit_staged(tools: Toolbox) -> SubmitResult:
+def _raw_sections(tools: Toolbox, staged: dict) -> dict:
+    """The exact staged records this submit sent: section -> raw kv string."""
+    out: dict[str, str] = {}
+    for k, v in staged.items():
+        if v:
+            try:
+                out[k] = tools.store.kv_get(_STAGED + k) or ""
+            except Exception:
+                pass
+    return {k: v for k, v in out.items() if v}  # called once, before the send
+
+
+def _clear_decided(tools: Toolbox) -> None:
+    """Once the last submitted draft is approved, rejected or superseded, clear exactly the sections it sent
+    (and only if they are unchanged since: newer staging is kept). kv only; never touches config."""
+    sub = _read_submit(tools)
+    if not sub or not isinstance(sub.get("approval_id"), int):
+        return
     try:
-        return _submit(tools)
+        a = tools.store.get_approval(sub["approval_id"])
+    except Exception:
+        return
+    if a is None or a.decision == "pending":
+        return
+    sent = sub.get("sections")
+    if not isinstance(sent, dict):
+        return
+    for sec, raw in sent.items():
+        try:
+            if sec in SECTIONS and tools.store.kv_get(_STAGED + sec) == raw:
+                tools.store.kv_set(_STAGED + sec, "")
+        except Exception:
+            pass
+
+
+def submit_staged(tools: Toolbox, sections: tuple[str, ...] | None = None) -> SubmitResult:
+    """sections=None sends every staged section (wizard). A tuple sends only those (settings edit screens)."""
+    try:
+        return _submit(tools, sections)
     except Exception as e:
         try:
             _audit(tools, "submit", "onboarding_draft_failed", "", type(e).__name__, "submit failed; nothing sent",
@@ -406,15 +490,24 @@ def submit_staged(tools: Toolbox) -> SubmitResult:
         return SubmitResult(ok=False, reason="failed")
 
 
-def _submit(tools: Toolbox) -> SubmitResult:
+def _google_email(tools: Toolbox) -> str | None:
+    try:
+        return _valid_email(tools.store.kv_get("google_account"))
+    except Exception:
+        return None
+
+
+def _submit(tools: Toolbox, sections: tuple[str, ...] | None = None) -> SubmitResult:
     # 1. the one predicate for "the owner channel is Telegram" (app.py _telegram() uses the same)
     if callable(getattr(tools.owner, "set_owner_id", None)) and tools.config.trust.owner_telegram_id is None:
         return SubmitResult(ok=False, reason="no_owner")
-    staged = staged_sections(tools)
+    _clear_decided(tools)  # a rejected/superseded/approved earlier submit must not be re-sent
+    staged = {k: v for k, v in staged_sections(tools).items() if sections is None or k in sections}
     if not any(staged.values()):
         return SubmitResult(ok=False, reason="nothing_staged")
+    sent_raw = _raw_sections(tools, staged)  # read once, before the send, so it cannot race
     cfg = current_config(tools)
-    changes = changes_from_sections({k: v for k, v in staged.items() if v}, cfg)
+    changes = changes_from_sections({k: v for k, v in staged.items() if v}, cfg, _google_email(tools))
     if not changes:
         return SubmitResult(ok=False, reason="nothing_changed")
     digest = _hash(changes)
@@ -449,7 +542,8 @@ def _submit(tools: Toolbox) -> SubmitResult:
     except Exception:
         pass
     tools.store.kv_set(_SUBMIT, json.dumps({"v": 1, "approval_id": new_id, "submitted_at": now.isoformat(),
-                                            "staged_hash": digest}))
+                                            "staged_hash": digest,
+                                            "sections": sent_raw}))
     _audit(tools, f"submit-{new_id}", "onboarding_draft_submitted", "owner.send_to_owner",
            f"approval_id={new_id}, changes={len(changes)}, delivery={delivery}",
            "web form draft sent to the owner; config unchanged until the owner approves")
@@ -469,11 +563,6 @@ def submit_status(tools: Toolbox) -> dict:
         return {"state": "none", "approval_id": aid}
     state = {"pending": "pending", "approved": "approved", "rejected": "rejected", "edited": "superseded"}.get(
         a.decision, "pending")
-    if state == "approved":
-        for s in SECTIONS:  # the only write on a GET, and kv only
-            try:
-                if tools.store.kv_get(_STAGED + s):
-                    tools.store.kv_set(_STAGED + s, "")
-            except Exception:
-                pass
+    if state != "pending":
+        _clear_decided(tools)  # the only write on a GET, and kv only
     return {"state": state, "approval_id": aid}

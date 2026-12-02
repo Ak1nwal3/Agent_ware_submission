@@ -110,7 +110,7 @@
   /* Resolves {status, data, net}. net is true when the request never got an answer. */
   function call(method, url, body) {
     var opts = { method: method, credentials: "same-origin", headers: { "Accept": "application/json" } };
-    if (method === "POST") {
+    if (method === "POST" || method === "PUT") {
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(body || {});
     }
@@ -316,11 +316,30 @@
 
   /* ---------- shared row builders ---------- */
   function noteRow(text) { return el("p", "muted small pad", text); }
+  /* shared by the hours view and editor: days with identical ranges share one group */
+  var HDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+  var HLABELS = { mon: "Monday", tue: "Tuesday", wed: "Wednesday", thu: "Thursday", fri: "Friday", sat: "Saturday", sun: "Sunday" };
+  function groupHours(days) {
+    var by = {}, order = [];
+    (days || []).forEach(function (dy) {
+      var rs = (dy.ranges || []).map(function (r) { return { open: r.open || "", close: r.close || "" }; });
+      var k = JSON.stringify(rs);
+      if (!by[k]) { by[k] = { days: [], ranges: rs, open: rs.length > 0 }; order.push(k); }
+      by[k].days.push(dy.day);
+    });
+    return order.map(function (k) { return by[k]; });
+  }
+  function groupLabel(dayKeys) {
+    var idx = dayKeys.map(function (x) { return HDAYS.indexOf(x); }).sort(function (a, b) { return a - b; });
+    var contiguous = idx.length > 1 && idx.every(function (v, i) { return !i || v === idx[i - 1] + 1; });
+    if (contiguous) { return HLABELS[HDAYS[idx[0]]] + " to " + HLABELS[HDAYS[idx[idx.length - 1]]]; }
+    return idx.map(function (i) { return HLABELS[HDAYS[i]]; }).join(", ");
+  }
   function kv(pairs) {
-    var dl = el("dl", "akv akv-w");
+    var dl = el("dl", "fgrid");
     pairs.forEach(function (p) {
       if (p[1] === null || p[1] === undefined || p[1] === "") { return; }
-      add(dl, add(el("div"), el("dt", "", p[0]), el("dd", "", p[1])));
+      add(dl, add(el("div", p[2] ? "full" : ""), el("dt", "", p[0]), el("dd", "", p[1])));
     });
     return dl;
   }
@@ -1075,22 +1094,16 @@
     });
   }
 
-  /* ---------- settings (read-only) ---------- */
+  /* ---------- settings (view, and edit through Telegram approval) ---------- */
   var SETTINGS_SECTION = pageId.indexOf("settings-") === 0 ? pageId.slice(9) : "";
   var AUTONOMY_COLS = [["acts_alone", "Acts alone", "badge-acted", "check", ""],
     ["needs_approval", "Asks me first", "badge-asked", "message", "These always wait for you. If you do not answer, they wait."],
     ["never", "Never", "badge-failed", "ban", "The agent can never do these. This cannot be changed."]];
-  function changeLine(host, href, text) {
-    var p = el("p", "muted small");
-    p.appendChild(document.createTextNode("To change this, use "));
-    p.appendChild(link(href, text));
-    p.appendChild(document.createTextNode(" or tell the agent on Telegram. Changes are confirmed on Telegram first."));
-    host.appendChild(p);
-  }
   function renderSettings(d) {
     setEmpty(false);
     var host = one("[data-setc]");
     clear(host);
+    if (EDIT_SECTION) { host.appendChild(editBar()); }
     var sch = (S.summary && S.summary.schedule) || { daily_summary_hour: 18, weekly_report: { weekday: 0, hour: 8 } };
     var wk = sch.weekly_report || {};
     function pad(n) { return (n < 10 ? "0" : "") + n; }
@@ -1098,8 +1111,8 @@
     if (SETTINGS_SECTION === "business") {
       var ct = d.contact || {};
       sec = section("Business");
-      sec.appendChild(kv([["Business name", d.name], ["Business email", ct.email], ["Business phone", ct.phone], ["Address", ct.address],
-        ["Timezone", d.timezone], ["Currency", d.currency], ["Assistant name", d.assistant_name]]));
+      sec.appendChild(kv([["Business name", d.name], ["Business type", d.business_type], ["Business email", d.google_email || ct.email], ["Business phone", ct.phone], ["Address", ct.address, true],
+        ["Timezone", d.timezone], ["Currency", d.currency]]));
       host.appendChild(sec);
       sec = section("Email signature", "Added to every email the agent sends.");
       var pre = el("p", "", d.signature || "");
@@ -1109,7 +1122,6 @@
       add(note, icon("lock"), el("span", "", "Every email says it was sent by an AI assistant on behalf of " + (d.name || "your business") + ". This line cannot be removed."));
       sec.appendChild(note);
       host.appendChild(sec);
-      changeLine(host, d.edit_url || "/onboarding/profile", "the profile page");
     } else if (SETTINGS_SECTION === "services") {
       var tb = el("div", "svtable");
       var head = el("div", "svr svh");
@@ -1125,17 +1137,13 @@
       tb.appendChild(ul);
       host.appendChild(tb);
       if (!(d.services || []).length) { host.appendChild(noteRow("No services yet.")); }
-      var row = el("p", "small");
-      row.appendChild(link(d.edit_url || "/onboarding/services", "Add or change a service"));
-      host.appendChild(row);
-      changeLine(host, d.edit_url || "/onboarding/services", "the services page");
     } else if (SETTINGS_SECTION === "hours") {
       sec = section("Opening hours");
       var days = el("ul", "days");
-      (d.days || []).forEach(function (dy) {
+      groupHours(d.days).forEach(function (g) {
         var li = el("li", "dyr");
-        var txt = dy.open && (dy.ranges || []).length ? dy.ranges.map(function (r) { return r.open + " to " + r.close; }).join(", ") : "Closed";
-        add(li, el("span", "dy-n", dy.label), el("span", dy.open ? "dy-t" : "muted dy-c", txt));
+        var txt = g.open ? g.ranges.map(function (r) { return r.open + " to " + r.close; }).join(", ") : "Closed";
+        add(li, el("span", "dy-n", groupLabel(g.days)), el("span", g.open ? "dy-t" : "muted dy-t dy-c", txt));
         days.appendChild(li);
       });
       sec.appendChild(days);
@@ -1143,7 +1151,6 @@
       sec = section("Appointments");
       sec.appendChild(kv([["Default appointment length", d.appointment_minutes + " min"], ["Buffer between bookings", d.buffer_minutes + " min"]]));
       host.appendChild(sec);
-      changeLine(host, d.edit_url || "/onboarding/hours", "the hours page");
     } else if (SETTINGS_SECTION === "automation") {
       var f = d.follow_ups || {};
       sec = section("Follow-ups", "The agent chases a quiet quote, then stops.");
@@ -1165,7 +1172,6 @@
       });
       sec.appendChild(lk);
       host.appendChild(sec);
-      changeLine(host, d.edit_url || "/onboarding/rules", "the rules page");
     } else if (SETTINGS_SECTION === "autonomy") {
       var w = el("p", "abn abn-warn");
       w.setAttribute("role", "status");
@@ -1224,11 +1230,505 @@
       host.appendChild(br);
     }
   }
+  /* ---------- settings editing: view -> editing -> review -> view (waiting for approval). Nothing here writes config:
+     Send stages the section and asks for approval on Telegram; the owner approves there. All text via textContent. ---------- */
+  var EDIT_SECTION = { business: "profile", services: "services", hours: "hours", automation: "rules" }[SETTINGS_SECTION] || "";
+  var PAGE_TITLES = { business: "Business information", services: "Services and pricing", hours: "Hours and appointments", automation: "Automation rules" };
+  var DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+  var DAY_LABELS = { mon: "Monday", tue: "Tuesday", wed: "Wednesday", thu: "Thursday", fri: "Friday", sat: "Saturday", sun: "Sunday" };
+  var ST = { mode: "view", draft: null, base: null, errors: {}, reg: {}, pending: false, delivery: "", note: "", banner: null, poll: null, sending: false, statusDone: false };
+
+  function toInt(s) { s = String(s).trim(); return /^-?\d+$/.test(s) ? Number(s) : null; }
+  function toPrice(s) { s = String(s).replace(/[,\s]/g, ""); return /^\d+(\.\d+)?$/.test(s) ? Number(s) : null; }
+  function str(v) { return v === null || v === undefined ? "" : String(v); }
+  function btn(text, cls, ic) {
+    var b = el("button", "btn " + cls);
+    b.type = "button";
+    if (ic) { b.appendChild(icon(ic)); }
+    b.appendChild(document.createTextNode(ic ? " " + text : text));
+    return b;
+  }
+  function msgBox(kind, text, extra) {
+    var w = el("div", "setmsg"), p = el("p", "abn " + kind);
+    p.setAttribute("role", kind === "abn-fail" ? "alert" : "status");
+    p.appendChild(el("span", "", text));
+    if (extra) { p.appendChild(extra); }
+    w.appendChild(p);
+    return w;
+  }
+
+  /* field registry so a 422 key lands next to its control */
+  function reg(key, input, slot) { ST.reg[key] = { input: input, slot: slot }; }
+  function updateReviewBtn() {
+    var b = one("[data-review-btn]");
+    if (b) { b.disabled = Object.keys(ST.errors).some(function (k) { return ST.reg[k] && ST.reg[k].slot; }); }
+  }
+  function resetErrBanner() {
+    var bn = one("[data-err-banner]");
+    if (bn) { bn.hidden = true; bn.textContent = "Check the highlighted fields."; }
+  }
+  function clearErr(key) {
+    if (!ST.errors[key]) { return; }
+    delete ST.errors[key];
+    var r = ST.reg[key];
+    if (r) { if (r.slot) { r.slot.textContent = ""; } if (r.input) { r.input.removeAttribute("aria-invalid"); } }
+    if (!Object.keys(ST.errors).length) { resetErrBanner(); }
+    updateReviewBtn();
+  }
+  function showFieldErrors() {
+    var first = null, loose = false;
+    Object.keys(ST.errors).forEach(function (k) {
+      var r = ST.reg[k];
+      if (!r || !r.slot) { loose = true; return; }
+      r.slot.textContent = ST.errors[k];
+      if (r.input) { r.input.setAttribute("aria-invalid", "true"); if (!first) { first = r.input; } }
+    });
+    var bn = one("[data-err-banner]");
+    if (bn) { bn.hidden = false; bn.textContent = loose ? "Check the highlighted fields. " + (ST.errors._ || ST.errors.services || ST.errors.hours || "") : "Check the highlighted fields."; }
+    updateReviewBtn();
+    say("Check the highlighted fields.");
+    if (first) { first.focus(); }
+  }
+  function field(key, label, value, o) {
+    o = o || {};
+    var wrap = el("div", "field"), id = "f-" + key.replace(/[^a-z0-9]/gi, "-");
+    var lb = el("label", "", label); lb.setAttribute("for", id);
+    var box = el("div", "in" + (o.mono ? " mono" : "")), inp = document.createElement(o.multiline ? "textarea" : "input");
+    inp.id = id;
+    if (o.multiline) { inp.rows = 3; } else { inp.type = "text"; if (o.numeric) { inp.setAttribute("inputmode", "numeric"); } }
+    inp.value = str(value);
+    if (o.maxLength) { inp.maxLength = o.maxLength; }
+    box.appendChild(inp);
+    add(wrap, lb, box);
+    var slot = el("p", "err row-err"); slot.setAttribute("role", "alert");
+    if (o.helper) { wrap.appendChild(el("p", "helper", o.helper)); }
+    wrap.appendChild(slot);
+    reg(key, inp, slot);
+    inp.addEventListener("input", function () { o.set(inp.value); clearErr(key); });
+    return wrap;
+  }
+
+  /* ---- drafts, built from the live view data ---- */
+  function buildDraft(d) {
+    if (SETTINGS_SECTION === "business") {
+      var c = d.contact || {};
+      return { business_name: str(d.name), business_type: str(d.business_type), phone: str(c.phone), address: str(c.address), signature: str(d.signature) };
+    }
+    if (SETTINGS_SECTION === "services") {
+      return { rows: (d.services || []).map(function (s) { return { name: s.name, price: str(s.price), duration_min: str(s.duration_min), aliases: (s.aliases || []).slice() }; }) };
+    }
+    if (SETTINGS_SECTION === "hours") {
+      var g = groupHours(d.days);
+      return { groups: g, appointment_minutes: str(d.appointment_minutes), buffer_minutes: str(d.buffer_minutes) };
+    }
+    var f = d.follow_ups || {};
+    return { after_days: str(f.after_days), max_follow_ups: str(f.max_follow_ups), reminder_hours_before: str(d.reminder_hours_before) };
+  }
+  function hoursMap(dr) {
+    var m = {};
+    DAYS.forEach(function (x) { m[x] = []; });
+    dr.groups.forEach(function (g) {
+      g.days.forEach(function (x) { m[x] = g.open ? g.ranges.map(function (r) { return { open: r.open.trim(), close: r.close.trim() }; }) : []; });
+    });
+    return m;
+  }
+  function removedNames(dr) {
+    var kept = {};
+    dr.rows.forEach(function (r) { kept[r.name.trim().toLowerCase()] = true; });
+    return ((ST.base && ST.base.services) || []).map(function (s) { return s.name; }).filter(function (n) { return !kept[n.toLowerCase()]; });
+  }
+  function payload() {
+    var dr = ST.draft;
+    if (SETTINGS_SECTION === "business") { var o = { business_name: dr.business_name.trim(), phone: dr.phone.trim(), address: dr.address.trim(), signature: dr.signature.trim() }; if (dr.business_type.trim()) { o.business_type = dr.business_type.trim(); } return o; }
+    if (SETTINGS_SECTION === "services") {
+      return { services: dr.rows.map(function (r) { return { name: r.name.trim(), price: toPrice(r.price), duration_min: toInt(r.duration_min), aliases: r.aliases }; }),
+               removed: removedNames(dr) };
+    }
+    if (SETTINGS_SECTION === "hours") { return { hours: hoursMap(dr), appointment_minutes: toInt(dr.appointment_minutes), buffer_minutes: toInt(dr.buffer_minutes) }; }
+    return { follow_ups: { after_days: toInt(dr.after_days), max_follow_ups: toInt(dr.max_follow_ups) }, reminder_hours_before: toInt(dr.reminder_hours_before) };
+  }
+
+  /* ---- review lines: [{text, muted, removed}] ---- */
+  function rangesText(rs) { return rs.length ? rs.map(function (r) { return r.open + " to " + r.close; }).join(", ") : "Closed"; }
+  function dayRuns(days) {
+    var runs = [], cur = [];
+    days.forEach(function (x) {
+      if (cur.length && DAYS.indexOf(x) === DAYS.indexOf(cur[cur.length - 1]) + 1) { cur.push(x); } else { if (cur.length) { runs.push(cur); } cur = [x]; }
+    });
+    if (cur.length) { runs.push(cur); }
+    return runs.map(function (r) { return r.length >= 3 ? DAY_LABELS[r[0]] + " to " + DAY_LABELS[r[r.length - 1]] : r.map(function (x) { return DAY_LABELS[x]; }).join(", "); }).join(", ");
+  }
+  function chg(label, a, b) { a = str(a).trim(); b = str(b).trim(); return a === b ? null : { text: label + ": " + (a || "empty") + " to " + (b || "empty") }; }
+  function reviewLines() {
+    var d = ST.base, dr = ST.draft, out = [];
+    function push(x) { if (x) { out.push(x); } }
+    if (SETTINGS_SECTION === "business") {
+      var c = d.contact || {};
+      push(chg("Business name", d.name, dr.business_name)); if (dr.business_type.trim()) { push(chg("Business type", d.business_type, dr.business_type)); } push(chg("Business phone", c.phone, dr.phone));
+      push(chg("Address", c.address, dr.address)); push(chg("Email signature", d.signature, dr.signature));
+      if (d.google_email && d.google_email !== c.email) { push(chg("Business email", c.email, d.google_email)); }
+    } else if (SETTINGS_SECTION === "services") {
+      var cur = d.currency, old = {};
+      (d.services || []).forEach(function (s) { old[s.name.toLowerCase()] = s; });
+      var seen = {};
+      dr.rows.forEach(function (r) {
+        var n = r.name.trim(), o = old[n.toLowerCase()], p = toPrice(r.price), m = toInt(r.duration_min);
+        seen[n.toLowerCase()] = true;
+        var desc = (p === null ? "price not set" : money(p, cur)) + ", " + (m === null ? "length not set" : m + " min");
+        if (!o) { out.push({ text: "Added: " + (n || "new service") + " (" + desc + ")" }); return; }
+        if (o.price !== p) { out.push({ text: n + " price: " + money(o.price, cur) + " to " + (p === null ? "not set" : money(p, cur)) }); }
+        if (o.duration_min !== m) { out.push({ text: n + " length: " + o.duration_min + " min to " + (m === null ? "not set" : m + " min") }); }
+      });
+      removedNames(dr).forEach(function (n) {
+        var o = old[n.toLowerCase()];
+        out.push({ text: "Removed: " + n, muted: o ? " (" + money(o.price, cur) + ")" : "", removed: true });
+      });
+    } else if (SETTINGS_SECTION === "hours") {
+      var nm = hoursMap(dr), before = {};
+      (d.days || []).forEach(function (dy) { before[dy.day] = dy.open ? (dy.ranges || []) : []; });
+      dr.groups.forEach(function (g) {
+        var diff = g.days.filter(function (x) { return JSON.stringify(nm[x]) !== JSON.stringify(before[x] || []); });
+        if (!diff.length) { return; }
+        var was = [];
+        diff.forEach(function (x) { var t = rangesText(before[x] || []); if (was.indexOf(t) < 0) { was.push(t); } });
+        out.push({ text: dayRuns(diff) + ": " + rangesText(nm[diff[0]]), muted: " (was " + was.join("; ") + ")" });
+      });
+      push(chg("Appointment length", d.appointment_minutes + " min", dr.appointment_minutes + " min"));
+      push(chg("Buffer between bookings", d.buffer_minutes + " min", dr.buffer_minutes + " min"));
+    } else {
+      var f = d.follow_ups || {};
+      push(chg("Follow up after (days)", f.after_days, dr.after_days)); push(chg("Most follow-ups", f.max_follow_ups, dr.max_follow_ups));
+      push(chg("Remind the customer (hours before)", d.reminder_hours_before, dr.reminder_hours_before));
+    }
+    return out;
+  }
+
+  /* ---- editors ---- */
+  function editorBody(h) {
+    var dr = ST.draft, sec;
+    if (SETTINGS_SECTION === "business") {
+      sec = section("Business");
+      add(sec, field("business_name", "Business name", dr.business_name, { set: function (v) { dr.business_name = v; } }),
+        field("business_type", "Business type", dr.business_type, { maxLength: 60, set: function (v) { dr.business_type = v; } }),
+        field("phone", "Business phone", dr.phone, { set: function (v) { dr.phone = v; } }),
+        field("address", "Address", dr.address, { set: function (v) { dr.address = v; } }));
+      var em = el("div", "field"), ge = ST.base.google_email;
+      em.appendChild(el("span", "lbl", "Business email"));
+      em.appendChild(el("p", "", ge || "Not set"));
+      var hp = el("p", "helper");
+      hp.appendChild(document.createTextNode(ge ? "From your Google account. Change it by connecting a different account. " : "Connect Google to set it. "));
+      hp.appendChild(link("/app/integrations", "Open Integrations"));
+      em.appendChild(hp);
+      sec.appendChild(em);
+      h.appendChild(sec);
+      sec = section("Email signature", "Added to every email the agent sends.");
+      sec.appendChild(field("signature", "Signature", dr.signature, { multiline: true, set: function (v) { dr.signature = v; } }));
+      h.appendChild(sec);
+    } else if (SETTINGS_SECTION === "services") {
+      servicesEditor(h);
+    } else if (SETTINGS_SECTION === "hours") {
+      sec = section("Opening hours", "Days with the same hours share a row. Tap a day to move it to its own row, or into this row.");
+      var gh = el("div", "days"); gh.id = "hours-groups";
+      sec.appendChild(gh);
+      h.appendChild(sec);
+      renderGroups();
+      sec = section("Appointments");
+      var two = el("div", "two");
+      add(two, field("appointment_minutes", "Default appointment length (minutes)", dr.appointment_minutes, { numeric: true, set: function (v) { dr.appointment_minutes = v; } }),
+        field("buffer_minutes", "Buffer between bookings (minutes)", dr.buffer_minutes, { numeric: true, set: function (v) { dr.buffer_minutes = v; } }));
+      sec.appendChild(two);
+      h.appendChild(sec);
+    } else {
+      sec = section("Follow-ups", "The agent chases a quiet quote, then stops.");
+      sec.appendChild(field("follow_ups.after_days", "Follow up after (days)", dr.after_days, { numeric: true, set: function (v) { dr.after_days = v; } }));
+      var fs = el("fieldset", "field rad"), lg = el("legend", "lbl", "Most follow-ups"), rs = el("p", "err row-err");
+      rs.setAttribute("role", "alert");
+      fs.appendChild(lg);
+      var rw = el("div", "radrow");
+      ["0", "1", "2"].forEach(function (v) {
+        var lb = el("label", "rad-o"), r = document.createElement("input");
+        r.type = "radio"; r.name = "max_follow_ups"; r.value = v; r.checked = dr.max_follow_ups === v;
+        r.addEventListener("change", function () { dr.max_follow_ups = v; clearErr("follow_ups.max_follow_ups"); });
+        if (v === "0") { reg("follow_ups.max_follow_ups", r, rs); }
+        add(lb, r, el("span", "", v));
+        rw.appendChild(lb);
+      });
+      fs.appendChild(rw);
+      fs.appendChild(el("p", "helper", "Two is the most. The agent stops at once if the customer says no."));
+      fs.appendChild(rs);
+      sec.appendChild(fs);
+      h.appendChild(sec);
+      sec = section("Reminders");
+      sec.appendChild(field("reminder_hours_before", "Remind the customer (hours before the booking)", dr.reminder_hours_before, { numeric: true, set: function (v) { dr.reminder_hours_before = v; } }));
+      h.appendChild(sec);
+    }
+  }
+
+  function servicesEditor(h) {
+    var dr = ST.draft, sec = section("Services", "The agent quotes only from this list. Removing a service takes effect only after you approve it on Telegram.");
+    var tb = el("div", "svtable"), head = el("div", "svr svh");
+    head.setAttribute("aria-hidden", "true");
+    add(head, el("span", "", "Service"), el("span", "", "Minutes"), el("span", "sv-p", "Price (" + (ST.base.currency || "") + ")"), el("span"));
+    tb.appendChild(head);
+    var ul = el("ul");
+    function paint() {
+      clear(ul);
+      dr.rows.forEach(function (r, i) {
+        var li = el("li"), row = el("div", "svr"), slot = el("p", "err row-err");
+        slot.setAttribute("role", "alert");
+        function cell(k, label, cls, num) {
+          var c = el("div", cls || ""), lb = el("span", "mlbl", label), inp = document.createElement("input");
+          inp.type = "text"; inp.className = "sin"; inp.value = r[k]; if (num) { inp.setAttribute("inputmode", "numeric"); }
+          inp.setAttribute("aria-label", "Service " + (i + 1) + " " + label.toLowerCase());
+          inp.addEventListener("input", function () { r[k] = inp.value; clearErr("services." + i + "." + k); clearErr("services"); });
+          reg("services." + i + "." + k, inp, slot);
+          add(c, lb, inp);
+          return c;
+        }
+        var del = el("button", "icb"); del.type = "button"; del.appendChild(icon("trash"));
+        del.setAttribute("aria-label", "Delete service " + (i + 1));
+        if (dr.rows.length < 2) { del.disabled = true; }
+        del.addEventListener("click", function () { dr.rows.splice(i, 1); ST.errors = {}; paint(); updateReviewBtn(); focusEl(one("#svc-add")); });
+        var act = el("div", "sv-a"); act.appendChild(del);
+        add(row, cell("name", "Name", "sv-n"), cell("duration_min", "Minutes", "sv-d", true), cell("price", "Price", "sv-p", true), act);
+        add(li, row, slot);
+        ul.appendChild(li);
+      });
+    }
+    var gslot = el("p", "err row-err"); gslot.setAttribute("role", "alert");
+    reg("services", null, gslot);
+    paint();
+    tb.appendChild(ul);
+    sec.appendChild(tb);
+    sec.appendChild(el("p", "helper", "Keep at least one service."));
+    sec.appendChild(gslot);
+    var ad = btn("Add a service", "btn-secondary btn-sm addrow", "plus"); ad.id = "svc-add";
+    ad.addEventListener("click", function () { dr.rows.push({ name: "", price: "", duration_min: "", aliases: [] }); paint(); var ins = ul.querySelectorAll("li:last-child input"); if (ins.length) { ins[0].focus(); } });
+    sec.appendChild(ad);
+    h.appendChild(sec);
+  }
+
+  /* hours: groups of days that share ranges; the payload stays per day */
+  function sortGroups(dr) {
+    dr.groups = dr.groups.filter(function (g) { return g.days.length; });
+    dr.groups.forEach(function (g) { g.days.sort(function (a, b) { return DAYS.indexOf(a) - DAYS.indexOf(b); }); });
+    dr.groups.sort(function (a, b) { return DAYS.indexOf(a.days[0]) - DAYS.indexOf(b.days[0]); });
+  }
+  function chipTap(g, x) {
+    var dr = ST.draft;
+    if (g.days.indexOf(x) >= 0) {
+      if (g.days.length < 2) { return; }
+      g.days.splice(g.days.indexOf(x), 1);
+      dr.groups.push({ days: [x], ranges: g.ranges.map(function (r) { return { open: r.open, close: r.close }; }), open: g.open });
+    } else {
+      dr.groups.forEach(function (o) { var i = o.days.indexOf(x); if (i >= 0) { o.days.splice(i, 1); } });
+      g.days.push(x);
+    }
+    sortGroups(dr);
+    ST.errors = {};
+    renderGroups(x);
+    updateReviewBtn();
+  }
+  function renderGroups(focusDay) {
+    var host = one("#hours-groups"), dr = ST.draft, focusEl2 = null;
+    if (!host) { return; }
+    clear(host);
+    dr.groups.forEach(function (g) {
+      var row = el("div", "hgrp"), names = g.days.map(function (x) { return DAY_LABELS[x]; }).join(", ");
+      var slot = el("p", "err row-err"); slot.setAttribute("role", "alert");
+      var chips = el("div", "hchips"); chips.setAttribute("role", "group"); chips.setAttribute("aria-label", "Days that share these hours");
+      DAYS.forEach(function (x) {
+        var on = g.days.indexOf(x) >= 0, c = el("button", "hchip", DAY_LABELS[x].slice(0, 3));
+        c.type = "button"; c.setAttribute("aria-pressed", on ? "true" : "false");
+        c.setAttribute("aria-label", DAY_LABELS[x] + (on ? ", in this row" : ", in another row"));
+        c.addEventListener("click", function () { chipTap(g, x); });
+        if (on && x === focusDay) { focusEl2 = c; }
+        chips.appendChild(c);
+      });
+      var left = el("div", "hleft");
+      add(left, chips, el("span", "hlab muted", groupLabel(g.days)));
+      row.appendChild(left);
+      var sw = el("label", "sw"), cb = document.createElement("input"), st = el("span", "", g.open ? "Open" : "Closed");
+      cb.type = "checkbox"; cb.setAttribute("role", "switch"); cb.checked = g.open; cb.setAttribute("aria-label", "Open on " + names);
+      add(sw, cb, st);
+      var right = el("div", "hright");
+      right.appendChild(sw);
+      var rng = el("div", "hrange");
+      function paintRanges() {
+        clear(rng);
+        if (!g.open) { rng.appendChild(el("span", "closed", "Closed all day")); return; }
+        g.ranges.forEach(function (r, ri) {
+          var wr = el("div", "hr");
+          [["open", "opens"], ["close", "closes"]].forEach(function (f, fi) {
+            if (fi) { var to = el("span", "to", "to"); to.setAttribute("aria-hidden", "true"); wr.appendChild(to); }
+            var bx = el("div", "in"), inp = document.createElement("input");
+            inp.type = "text"; inp.className = "mono"; inp.maxLength = 5; inp.placeholder = fi ? "17:00" : "09:00"; inp.value = r[f[0]];
+            inp.setAttribute("aria-label", names + " " + f[1] + (g.ranges.length > 1 ? ", range " + (ri + 1) : ""));
+            inp.addEventListener("input", function () { r[f[0]] = inp.value; g.days.forEach(function (x) { clearErr("hours." + x + "." + ri + "." + f[0]); clearErr("hours." + x); clearErr("hours"); }); });
+            g.days.forEach(function (x) { reg("hours." + x + "." + ri + "." + f[0], inp, slot); });
+            bx.appendChild(inp); wr.appendChild(bx);
+          });
+          if (g.ranges.length > 1) {
+            var rm = el("button", "icb"); rm.type = "button"; rm.appendChild(icon("trash")); rm.setAttribute("aria-label", "Remove range " + (ri + 1) + " for " + names);
+            rm.addEventListener("click", function () { g.ranges.splice(ri, 1); ST.errors = {}; paintRanges(); updateReviewBtn(); });
+            wr.className = "hr hr-x"; wr.appendChild(rm);
+          }
+          rng.appendChild(wr);
+        });
+        if (g.ranges.length < 3) {
+          var ar = btn("Add hours", "btn-ghost btn-sm", "plus");
+          ar.addEventListener("click", function () { g.ranges.push({ open: "", close: "" }); paintRanges(); var ins = rng.querySelectorAll("input"); if (ins.length) { ins[ins.length - 2].focus(); } });
+          rng.appendChild(ar);
+        }
+      }
+      cb.addEventListener("change", function () {
+        g.open = cb.checked; ST.errors = {};
+        if (g.open && !g.ranges.length) { g.ranges = [{ open: "", close: "" }]; }
+        st.textContent = g.open ? "Open" : "Closed";
+        paintRanges(); updateReviewBtn();
+      });
+      paintRanges();
+      right.appendChild(rng);
+      row.appendChild(right);
+      host.appendChild(row);
+      host.appendChild(slot);
+      reg("hours", null, slot);
+    });
+    if (focusEl2) { focusEl2.focus(); }
+  }
+
+  /* ---- screens ---- */
+  function editBar() {
+    var w = el("div", "edit-bar");
+    if (ST.note) { w.appendChild(msgBox("abn-neutral", ST.note)); }
+    if (ST.pending) {
+      w.appendChild(msgBox("abn-warn", ST.delivery === "queued"
+        ? "Waiting for your approval. Queued, it will be delivered when you next message the agent on Telegram."
+        : "Waiting for your approval on Telegram. Nothing changes until you approve."));
+    }
+    var b = btn("Edit", "btn-secondary btn-sm", "pencil");
+    b.setAttribute("data-edit", "");
+    if (ST.pending) { b.disabled = true; b.setAttribute("aria-disabled", "true"); }
+    b.addEventListener("click", startEdit);
+    var row = el("div", "edit-row");
+    row.appendChild(b);
+    w.appendChild(row);
+    return w;
+  }
+  function startEdit() {
+    if (ST.pending || !settingsData) { return; }
+    ST.base = settingsData; ST.draft = buildDraft(settingsData); ST.errors = {}; ST.reg = {}; ST.note = ""; ST.banner = null; ST.mode = "editing";
+    paintEdit();
+    say("You are editing " + PAGE_TITLES[SETTINGS_SECTION] + ".");
+  }
+  function cancelEdit() { ST.mode = "view"; ST.draft = null; ST.errors = {}; resetErrBanner(); renderSettings(settingsData); say("Editing cancelled. Nothing changed."); }
+  function paintEdit() {
+    var h = one("[data-setc]"); clear(h); ST.reg = {};
+    var ban = el("p", "abn abn-neutral"); ban.appendChild(icon("pencil"));
+    ban.appendChild(el("span", "", "You are editing " + PAGE_TITLES[SETTINGS_SECTION] + ". Nothing changes until you approve it on Telegram."));
+    var bw = el("div", "setmsg"); bw.appendChild(ban); h.appendChild(bw);
+    var eb = el("p", "abn abn-fail", "Check the highlighted fields."); eb.setAttribute("role", "alert"); eb.setAttribute("data-err-banner", ""); eb.hidden = true;
+    var ew = el("div", "setmsg"); ew.appendChild(eb); h.appendChild(ew);
+    if (ST.banner) { h.appendChild(ST.banner); }
+    editorBody(h);
+    var foot = el("div", "set-foot"), c = btn("Cancel", "btn-secondary"), r = btn("Review changes", "btn-primary");
+    r.setAttribute("data-review-btn", "");
+    c.addEventListener("click", cancelEdit);
+    r.addEventListener("click", function () { ST.mode = "review"; ST.banner = null; ST.errors = {}; resetErrBanner(); paintReview(); say("Review changes."); });
+    add(foot, c, r);
+    h.appendChild(foot);
+    if (Object.keys(ST.errors).length) { showFieldErrors(); }
+  }
+  function paintReview(msg) {
+    var h = one("[data-setc]"); clear(h);
+    var sec = section("Review changes", "Check what will change. Nothing is saved until you approve it on Telegram.");
+    var lines = reviewLines(), any = false;
+    if (msg) { h.appendChild(msg); }
+    if (!lines.length) { sec.appendChild(el("p", "", "Nothing changed")); }
+    else {
+      var ul = el("ul", "rvl");
+      lines.forEach(function (l) {
+        var li = el("li", l.removed ? "rvl-rm" : "");
+        li.appendChild(el("span", "", l.text));
+        if (l.muted) { li.appendChild(el("span", "muted", l.muted)); }
+        if (l.removed) { any = true; }
+        ul.appendChild(li);
+      });
+      sec.appendChild(ul);
+      if (any) { sec.appendChild(el("p", "helper", "This stays removed until you add it again.")); }
+    }
+    h.appendChild(sec);
+    var foot = el("div", "set-foot"), back = btn("Back to editing", "btn-secondary");
+    back.addEventListener("click", function () { ST.mode = "editing"; paintEdit(); });
+    foot.appendChild(back);
+    if (lines.length) {
+      var send = btn("Send to Telegram", "btn-primary", "send"); send.setAttribute("data-send", "");
+      if (ST.sending) { send.disabled = true; }
+      send.addEventListener("click", sendDraft);
+      foot.appendChild(send);
+    }
+    h.appendChild(foot);
+  }
+  function retryBox(text, extra) { return msgBox("abn-fail", text, extra); }
+  function sendDraft() {
+    if (ST.sending) { return; }
+    ST.sending = true; paintReview();
+    function fail(msg, extra) { ST.sending = false; paintReview(retryBox(msg, extra)); say(msg); }
+    call("PUT", "/api/onboarding/" + EDIT_SECTION, payload()).then(function (res) {
+      if (res.status === 422) {
+        ST.sending = false; ST.mode = "editing"; var rd = res.data; ST.errors = (rd && rd.fields) || { _: "Check the highlighted fields." };
+        paintEdit(); return null;
+      }
+      if (!good(res)) { fail("Something went wrong. Your changes are kept. Try again."); return null; }
+      return call("POST", "/api/onboarding/submit", { sections: [EDIT_SECTION] }).then(function (r2) {
+        ST.sending = false;
+        if (good(r2)) {
+          ST.pending = true; ST.delivery = r2.data.delivery || ""; ST.mode = "view"; ST.draft = null; ST.note = ""; ST.errors = {};
+          renderSettings(settingsData); startPoll(); say("Sent to Telegram. Waiting for your approval."); return;
+        }
+        var code = r2 && r2.data && r2.data.error;
+        if (code === "telegram_not_connected") { ST.sending = false; paintReview(retryBox("Connect Telegram first.", link("/app/telegram", "Go to Telegram"))); say("Connect Telegram first."); return; }
+        if (code === "nothing_changed") { ST.mode = "view"; ST.draft = null; ST.note = "Nothing differs from your current settings."; renderSettings(settingsData); say(ST.note); return; }
+        fail("Something went wrong. Your changes are kept. Try again.");
+      });
+    });
+  }
+
+  /* ---- waiting for approval ---- */
+  function startPoll() { stopPoll(); ST.poll = window.setInterval(checkStatus, 3000); }
+  function stopPoll() { if (ST.poll) { window.clearInterval(ST.poll); ST.poll = null; } }
+  function checkStatus() {
+    if (document.hidden && ST.poll) { return Promise.resolve(); }
+    return call("GET", "/api/onboarding/submit/status").then(function (res) {
+      if (!good(res)) { return; }
+      var s = res.data.state;
+      if (s === "pending") { if (!ST.pending) { ST.pending = true; if (ST.mode === "view") { renderSettings(settingsData); } } if (!ST.poll) { startPoll(); } return; }
+      if (!ST.pending) { return; }  /* a finished earlier request is not news on a fresh page load */
+      ST.pending = false; stopPoll();
+      if (s === "approved") {
+        ST.note = "Your changes are applied.";
+        call("GET", "/api/app/settings/" + SETTINGS_SECTION).then(function (r) { if (good(r)) { settingsData = r.data; } if (ST.mode === "view") { renderSettings(settingsData); } });
+      } else if (s === "rejected" || s === "superseded") { ST.note = "Not applied. Your settings did not change."; }
+      else { ST.note = ""; }
+      if (ST.mode === "view") { renderSettings(settingsData); }
+      if (ST.note) { say(ST.note); }
+    });
+  }
+  document.addEventListener("visibilitychange", function () { if (!document.hidden && ST.pending) { checkStatus(); } });
+
+
   var settingsData = null;
+  function showSettings(d) {
+    settingsData = d;
+    if (EDIT_SECTION && ST.mode !== "view") { return; }  /* a poll never replaces what the owner is typing */
+    renderSettings(d);
+  }
   function fetchSettings() {
     return call("GET", "/api/app/settings/" + SETTINGS_SECTION).then(function (res) {
-      if (good(res)) { setLost(false); S.ok = true; settingsData = res.data; renderSettings(res.data); }
-      else { onFail(res); }
+      if (good(res)) {
+        setLost(false); S.ok = true; settingsData = res.data; showSettings(res.data);
+        if (EDIT_SECTION && !ST.statusDone) { ST.statusDone = true; checkStatus(); }
+      } else { onFail(res); }
       return res;
     });
   }
