@@ -1583,12 +1583,11 @@ def test_65_dashboard_banner_copy():
 
 
 def test_66_profile_helper_text_and_field_name():
-    helper = ("This is the address customers see in your emails. The agent reads and sends from your connected "
-              "Google account (shown on Integrations).")
-    assert helper in flat(PROFILE) and "Business email" in PROFILE
-    assert 'name="email"' in PROFILE
+    # The business email is no longer an input: it comes from the linked Google account (plan settings-edit, Decision 2).
+    assert 'name="email"' not in PROFILE and "f-email" not in PROFILE and "Business email" not in PROFILE
+    assert "Customers see your Google account address on emails." in flat(PROFILE)
     js = (ROOT / "src" / "backoffice" / "monitor" / "web" / "onboarding" / "onboarding.js").read_text(encoding="utf-8")
-    assert "contact" in js and re.search(r"contact\s*[:.]?\s*\{?[^\n]*email", js) or "contact.email" in js or "email" in js
+    assert not re.search(r"""email\s*:\s*[^,}\n]*\.value""", js)  # the page never reads or posts an email value
 
 
 def test_audit_decisions_for_refusals(w):

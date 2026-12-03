@@ -52,6 +52,8 @@ def describe(change: FieldChange, cfg: BusinessConfig) -> str:
         values = change.value if isinstance(change.value, list) else []
         item = values[0] if values and isinstance(values[0], dict) else {}
         name = clean_name(str(item.get("name") or "")) or "?"
+        if item.get("remove") is True:
+            return f"Removed: {name}"
         head = name if cfg.find_service(name) else f"{name} (new)"
         bits = []
         if "price" in item:
@@ -78,6 +80,8 @@ def describe(change: FieldChange, cfg: BusinessConfig) -> str:
         return f"Buffer between appointments: {change.value} min"
     if change.path == "business_name":
         return f"Business name: {_short(change.value)}"
+    if change.path == "business_type":
+        return f"Business type: {_short(change.value)}"
     if change.path == "contact":
         v = change.value if isinstance(change.value, dict) else {}
         parts = [f"{label} {_short(v[key]) if str(v.get(key) or '').strip() else 'none'}"
@@ -149,6 +153,9 @@ def merge_changes(existing: list[FieldChange], new: list[FieldChange],
             ov, nv = dict(old.value[0]), dict(incoming.value[0])
             if str(ov.get("name", "")).lower() == str(nv.get("name", "")).lower():
                 merged.value = [{**ov, **nv}]
+                if ov.get("remove") is True and "remove" not in nv:
+                    # an edited item is never a deletion: a price correction drops the remove flag
+                    merged.value[0].pop("remove", None)
         merged.confirmed = confident(merged, cfg)
         if is_resolved(merged, cfg):
             merged.question = None

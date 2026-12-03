@@ -1664,7 +1664,7 @@ def test_copy_truth():
     assert "tickText(s.tick_seconds)" in JS and 'return "minute"' in JS
     for n in PAGE_FILES:
         src = page(n)
-        for b in ("Last seen working", "Reminder before each booking", "Shortest notice", "Business type",
+        for b in ("Last seen working", "Reminder before each booking", "Shortest notice",
                   "Filled in from your Google account", "With 20% off", "What the customer wrote", "Open Telegram",
                   "Open Gmail", "Slot length", "Daily summary time", "uptime"):
             assert b not in src and b not in JS, (n, b)
@@ -1684,7 +1684,7 @@ def test_settings_pages_are_read_only():
         assert not re.search(r"<input|<select|<textarea", src), s
         assert "data-setc" in src
     assert not re.search(r"<button[^>]*>\s*Add a service", page("dashboard")) and 'href="/onboarding/services"' in page("dashboard")
-    assert "Add or change a service" in JS and "data-move" not in JS
+    assert "Add or change a service" not in JS and "data-move" not in JS
 
 
 def test_review_page_finish_link():

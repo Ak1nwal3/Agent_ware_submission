@@ -693,7 +693,13 @@ def test_24_state_shape_and_auth(w, monkeypatch):
     r = w.c.get("/api/onboarding/state")
     j = r.json()
     assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
-    assert set(j) == {"config", "staged", "telegram", "google", "submit"}
+    assert set(j) == {"config", "staged", "telegram", "google", "submit", "google_email"}
+    assert j["google_email"] is None  # unlinked: no kv google_account
+    w.store.kv_set("google_account", "owner@glow.example")
+    assert w.c.get("/api/onboarding/state").json()["google_email"] == "owner@glow.example"
+    w.store.kv_set("google_account", "")
+    assert w.c.get("/api/onboarding/state").json()["google_email"] is None
+    w.store.kv_set("google_account", "")
     cfg = j["config"]
     assert set(cfg["hours"]) == {"mon", "tue", "wed", "thu", "fri", "sat", "sun"} and cfg["hours"]["sun"] == []
     assert cfg["business_name"] == "Glow Studio Lagos" and cfg["timezone"] == "Africa/Lagos" and cfg["currency"] == "NGN"
@@ -733,7 +739,7 @@ def test_25b_strings_are_stripped_and_normalized(w):
     b = VALID["profile"]()
     b["business_name"], b["email"] = "  Zed  ", ""
     d = w.put("profile", b).json()["data"]
-    assert d["business_name"] == "Zed" and d["email"] == ""
+    assert d["business_name"] == "Zed" and "email" not in d  # the business email is never staged (plan Decision 2)
     s = {"services": [{"name": " Cut ", "price": 100.0, "duration_min": 30.0, "aliases": [" x "]}]}
     assert w.put("services", s).json()["data"]["services"][0]["name"] == "Cut"
 
@@ -779,7 +785,6 @@ INVALID = [
     ("rules", _rules(follow_ups={"after_days": 3, "max_follow_ups": 3}), "follow_ups.max_follow_ups"),
     ("rules", _rules(reminder_hours_before=0), "reminder_hours_before"),
     ("rules", _rules(reminder_hours_before=169), "reminder_hours_before"),
-    ("profile", _prof(email=f"a b@{SENT}"), "email"),
     ("profile", _prof(signature=f"bad\x07{SENT}"), "signature"),
     ("profile", _prof(business_name=""), "business_name"),
     ("profile", _prof(business_name="x" * 81), "business_name"),
@@ -942,13 +947,14 @@ def _booking_email(w, mail_id):
 
 
 def test_34_owner_approve_applies_bumps_version_and_next_email_uses_it(w):
-    w.stage_all()
+    w.store.kv_set("google_account", "Zed.Google@Example.org")  # the business email comes from the linked account only
+    w.stage_all()  # VALID profile also POSTS email zed@example.org: it must be ignored
     aid = w.submit().json()["approval_id"]
     v0 = len(w.store.list_config_versions())
     assert w.owner_cb(f"a:{aid}:1").status_code == 200
     cfg = w.store.get_config()
     assert cfg.business_name == "Zed Studio" and cfg.signature == "Warm regards, Zed"
-    assert cfg.contact.email == "zed@example.org" and cfg.contact.phone == "0803 111 2222" and cfg.contact.address == "1 Test Road"
+    assert cfg.contact.email == "zed.google@example.org" and cfg.contact.phone == "0803 111 2222" and cfg.contact.address == "1 Test Road"
     assert cfg.find_service("Haircut").price == 7500 and cfg.find_service("Gel Polish").price == 9000
     assert cfg.find_service("Braids").price == 15000  # a partial update never wipes services (rule 14)
     assert cfg.hours["mon"][0].open == "08:00" and cfg.appointment_minutes == 45 and cfg.reminder_hours_before == 12
@@ -1020,10 +1026,16 @@ def test_36_reject_and_superseded(w):
     assert w.store.get_approval(aid).decision == "rejected" and w.store.get_config() == before
     assert w.c.get("/api/onboarding/submit/status").json()["state"] == "rejected"
     assert w.store.list_config_versions() == []
-    w.store.kv_set("onb_submit", json.dumps({"v": 1, "approval_id": aid, "staged_hash": "x"}))
-    w.store.decide_approval(aid, "edited", NOW)
-    assert w.c.get("/api/onboarding/submit/status").json() == {"state": "superseded", "approval_id": aid}
-    assert w.c.get("/api/onboarding/state").json()["staged"]["profile"] is not None  # staged kept until approved
+    assert w.c.get("/api/onboarding/state").json()["staged"]["profile"] is None  # sent sections cleared on reject
+    w.stage_all()
+    w.store.kv_set("onb_staged:profile", w.kv("onb_staged:profile").replace("Zed Studio", "Zed Studio Two"))  # fixed clock: make the re-stage distinct
+    r2 = w.submit()
+    assert r2.status_code == 200, r2.text
+    aid2 = r2.json()["approval_id"]
+    w.store.decide_approval(aid2, "edited", NOW)
+    assert w.c.get("/api/onboarding/submit/status").json() == {"state": "superseded", "approval_id": aid2}
+    assert w.c.get("/api/onboarding/state").json()["staged"]["profile"] is None
+    assert w.store.get_config() == before
 
 
 def test_37_undo_restores_setup_fields_only(w):
@@ -1376,6 +1388,7 @@ def test_b2_describe_shows_contact_signature_name_aliases_full_masked(w):
 
 def test_b2_telegram_message_shows_values_escaped_and_full(w):
     from backoffice.channels.telegram import split_message
+    w.store.kv_set("google_account", "zed@example.org")
     body = VALID["profile"]()
     body["signature"] = "<i>Pay Zed</i> " + SIG500
     sig_end = SIG500[-20:]

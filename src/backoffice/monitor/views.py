@@ -633,8 +633,9 @@ def build_summary(tools, tg: dict) -> dict:
 def build_settings(tools, section: str, tg: dict) -> dict | None:
     cfg = tools.config
     if section == "business":
-        return {"name": cfg.business_name,
-                "contact": {"email": cfg.contact.email, "phone": cfg.contact.phone, "address": cfg.contact.address},
+        return {"name": cfg.business_name, "business_type": getattr(cfg, "business_type", "") or "",
+                "contact": {"email": cfg.contact.email, "phone": cfg.contact.phone, "address": cfg.contact.address},  # email: read-only
+                "google_email": _google_account(tools),
                 "signature": cfg.signature, "timezone": cfg.timezone, "currency": cfg.currency,
                 "assistant_name": cfg.assistant_name, "ai_disclosure": cfg.ai_disclosure,
                 "edit_url": "/onboarding/profile"}
