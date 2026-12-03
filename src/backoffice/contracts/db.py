@@ -65,18 +65,27 @@ class Document(BaseModel):
     source_id: str = ""  # gmail message id + ":" + attachment name; replay/duplicate guard
 
 
+ApprovalDecision = Literal["pending", "approved", "edited", "rejected", "superseded"]
+
+
 class Approval(BaseModel):
     """A pending owner decision. Owner replies "<id> 1|2|3" (1 Approve, 2 Edit, 3 Reject)."""
     id: int | None = None
     kind: Literal["action", "config_draft", "owner_task"] = "action"
     action_proposed: str  # human-readable summary shown on WhatsApp
-    payload: dict[str, Any] = {}  # what to execute on approve (or draft id)
+    payload: dict[str, Any] = {}  # DISPLAY / LEGACY ONLY since exec-p3: never executed from once action_hash is set
     reason: str
     input_id: str = ""
     whatsapp_message_id: str = ""
-    decision: Literal["pending", "approved", "edited", "rejected"] = "pending"
+    decision: ApprovalDecision = "pending"
     created_at: datetime
     decided_at: datetime | None = None
+    # exec-p3: the approval holds the exact thing the owner saw ("" / None = legacy row)
+    action_json: str = ""  # canonical JSON: action -> ApprovedAction; config_draft -> ConfigDraft; owner_task -> OwnerTaskPlan
+    action_hash: str = ""  # sha256 hex of action_json (actions.bind)
+    executed_hash: str = ""  # hash of what actually ran: action_hash on Approve, the new action's hash on Edit
+    config_version: int | None = None  # newest ConfigVersion.id when the action was rendered (audit + hint)
+    supersedes: int | None = None  # id of the approval this one replaces (price changed, legacy re-bind)
 
 
 class AuditRow(BaseModel):
@@ -139,6 +148,16 @@ class Store(Protocol):
     def get_approval(self, approval_id: int) -> Approval | None: ...
     def list_approvals(self, decision: str | None = None) -> list[Approval]: ...
     def decide_approval(self, approval_id: int, decision: str, at: datetime) -> None: ...
+    def decide_approval_if_pending(self, approval_id: int, decision: str, at: datetime) -> bool:
+        """Atomic compare-and-set (exec-p3): pending -> decision. True only for the one caller that changed it;
+        missing id or already decided -> False. SQLite: BEGIN IMMEDIATE under the store lock."""
+        ...
+    def reopen_approval(self, approval_id: int, from_decision: str) -> bool:
+        """Atomic: from_decision -> pending, decided_at cleared. True only if the row was in from_decision."""
+        ...
+    def set_executed_hash(self, approval_id: int, executed_hash: str) -> None:
+        """Writes only Approval.executed_hash, the hash of what actually ran, for example after an owner Edit."""
+        ...
     # global pause flag (rule 12)
     def is_paused(self) -> bool: ...
     def set_paused(self, paused: bool) -> None: ...
@@ -223,6 +242,7 @@ class Store(Protocol):
     def outbox_save(self, e: OutboxEntry) -> None: ...  # UPDATE by key; KeyError if missing
     def outbox_get(self, key: str) -> OutboxEntry | None: ...
     def outbox_list(self, status: str | None = None, limit: int = 200) -> list[OutboxEntry]: ...  # newest first
+    def outbox_for_input(self, input_id: str) -> list[OutboxEntry]: ...  # exec-p3: one input's rows, oldest first
     def get_booking(self, booking_id: int) -> Booking | None: ...
     # config versions (undo)
     def add_config_version(self, v: ConfigVersion) -> int: ...

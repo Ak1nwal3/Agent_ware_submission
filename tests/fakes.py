@@ -171,8 +171,8 @@ class FakeCalendar:
         self.multi_day = False  # opt-in: find_free_slots rolls into the next 6 days, from `day` on
         self._n = 0
 
-    def is_free(self, start, end):
-        for s, e in self.busy + [(v.start, v.end) for v in self.events.values()]:
+    def is_free(self, start, end, ignore_event_id=None):
+        for s, e in self.busy + [(v.start, v.end) for k, v in self.events.items() if k != ignore_event_id]:
             if start < e and s < end:
                 return False
         return True
@@ -290,7 +290,8 @@ class FakeOwner:
         return False
 
     def is_owner(self, from_number):
-        return from_number == self.cfg.trust.owner_whatsapp
+        tg = self.cfg.trust.owner_telegram_id
+        return from_number == self.cfg.trust.owner_whatsapp or (tg is not None and from_number == f"telegram:{tg}")
 
     def parse_inbound(self, form):
         raise NotImplementedError
@@ -465,14 +466,31 @@ def owner_form(body: str, from_: str = OWNER, sid: str = "SM1", **extra) -> dict
 
 
 def pending_booking_approval(tb, **payload):
-    """A flag-free confirm_booking approval for ada@example.org, as act_ask_owner would store it."""
+    """A hash-bound confirm_booking approval for ada@example.org, as act_ask_owner stores it (exec-p3). Flags, an unknown
+    service or a non-booking proposal give args=None (nothing executable), like build_ask_args."""
+    from backoffice.contracts.actions import ApprovedAction, BookArgs, bind
     from backoffice.contracts.db import Approval
+    from backoffice.core.scheduling import render_booking_email
     p = {"proposed": "confirm_booking", "sender": "ada@example.org", "thread_id": "t-m1", "type": "booking",
          "flags": [], "message_id": "m1", "subject": "Booking", "service": "Haircut",
          "requested_start": datetime(2026, 12, 1, 14, 0, tzinfo=TZ).isoformat(), "requested_end": None,
          "client_name": "Ada", "holding_sent": False, **payload}
-    return tb.store.add_approval(Approval(action_proposed="booking from ada", reason="test", payload=p,
-                                          input_id="m1", created_at=tb.clock.now()))
+    svc = tb.config.find_service(p["service"] or "")
+    start = datetime.fromisoformat(p["requested_start"]) if isinstance(p["requested_start"], str) else p["requested_start"]
+    args = None
+    if p["proposed"] == "confirm_booking" and svc is not None and not ({"unknown_item", "invalid_date"} & set(p["flags"])):
+        end = start + timedelta(minutes=(svc.duration_min or tb.config.appointment_minutes))
+        subj, body, items = render_booking_email(tb.config, svc, start, end, p["client_name"])
+        args = BookArgs(service=svc.name, start=start, end=end, client_name=p["client_name"], subject=subj, body=body,
+                        line_items=[(n, float(x)) for n, x in items], notify=False, to=p["sender"],
+                        thread_id=p["thread_id"])
+    aa = ApprovedAction(proposed=p["proposed"], type=p["type"], args=args, reply_to=p["sender"], thread_id=p["thread_id"],
+                        message_id=p["message_id"], subject=p["subject"], client_name=p["client_name"],
+                        service=p["service"], flags=list(p["flags"]), picked_slot=bool(p.get("picked_slot")),
+                        holding_sent=p["holding_sent"], holding_note=p.get("holding_note", ""))
+    j, h = bind(aa)
+    return tb.store.add_approval(Approval(action_proposed="booking from ada", reason="test", payload=p, input_id="m1",
+                                          created_at=tb.clock.now(), action_json=j, action_hash=h))
 
 
 def make_app_client(tb, monkeypatch, *, public_url=PUBLIC_URL, auth=AUTH_TOKEN, monitor=MONITOR_TOKEN):
@@ -504,3 +522,73 @@ def login_session(client):
     import backoffice.app as appmod
     client.cookies.set("bo_session", appmod._make_session())
     return client
+
+
+def authorised_ctx(tb, action, item):
+    """A Ctx whose gated verdict authorises `action` (exec-p3: the only caller-side authority besides approval_id)."""
+    from backoffice.contracts.gates import ACTION_AUTONOMY
+    from backoffice.contracts.llm_steps import Decision
+    from backoffice.core import executor as X
+    key = X._policy_key(action)
+    proposed = next((p for p, k in ACTION_AUTONOMY.items() if k == key and p != "none"), "none")
+    return X.Ctx(item, tb, origin=action.origin, verdict=Decision(action="act", proposed=proposed, reason="test"))
+
+
+# ---- exec-p4: owner proof helpers (the only place tests mint proofs; src/ mints in app.py only)
+def owner_proof(tb, channel="twilio"):
+    from backoffice.core import proof as P
+    return P.mint_proof("web", P.WEB_SUBJECT) if channel == "web" else P.mint_proof(channel, tb.config.trust.owner_whatsapp)
+
+
+def signed(msg, tb):
+    """An OwnerInbound carrying a fresh valid proof (as app.py would stamp it after the edge check)."""
+    return msg.model_copy(update={"proof": owner_proof(tb)})
+
+
+def owner_scope(tb, channel="twilio"):
+    """Context manager: runs the block as one accepted owner command (proof.scope(proof.accept(...)))."""
+    from contextlib import contextmanager
+    from backoffice.core import proof as P
+
+    @contextmanager
+    def _cm():
+        with P.scope(P.accept(tb, owner_proof(tb, channel))):
+            yield
+    return _cm()
+
+
+def owner_cmd(msg, tb):
+    """core handle_owner_message with a real minted proof for the message's own sender (no proof is replaced, never faked).
+    A message that already carries a proof is passed through untouched, so forged/replayed cases stay testable."""
+    from backoffice.core import proof as P
+    from backoffice.core.owner_commands import handle_owner_message
+    if msg.proof is None:
+        ch = "telegram" if msg.from_number.startswith("telegram:") else "twilio"
+        msg = msg.model_copy(update={"proof": P.mint_proof(ch, msg.from_number)})
+    return handle_owner_message(msg, tb)
+
+
+def _scoped(fn):
+    """Run an onboarding entry point inside one accepted owner command (as owner_commands does); tools is the last arg."""
+    def wrapper(*args, **kw):
+        with owner_scope(args[-1]):
+            return fn(*args, **kw)
+    wrapper.__name__ = fn.__name__
+    return wrapper
+
+
+def onboarding_entries():
+    from backoffice import onboarding as O
+    return _scoped(O.handle_owner_message), _scoped(O.handle_approval_reply), _scoped(O.handle_undo)
+
+
+def as_web_owner(fn):
+    """Decorator: run the whole test as one accepted web-owner command (real minted + accepted proof; no tools needed)."""
+    import functools
+    from backoffice.core import proof as P
+
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        with P.scope(P.accept(None, P.mint_proof("web", P.WEB_SUBJECT))):
+            return fn(*a, **kw)
+    return wrapper

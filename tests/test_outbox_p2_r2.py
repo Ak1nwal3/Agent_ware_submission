@@ -3,6 +3,8 @@ Helpers come from test_outbox_p2. A crash is `Crash` (BaseException); a new proc
 clock moved past the 10 min outbox lease."""
 from __future__ import annotations
 
+from fakes import as_web_owner
+
 import re
 import sqlite3
 from datetime import timedelta
@@ -190,6 +192,7 @@ def test_n1_takeover_needs_the_lease_across_two_connections(tmp_path):
 
 
 # ---------------- N3
+@as_web_owner
 def test_n3_replayed_recipients_go_to_already_not_sent():
     tb = mk()
     r = [f"c{i}@example.org" for i in range(3)]

@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 import backoffice.app as appmod
 from backoffice.contracts.tools import OwnerInbound, SendResult
 from backoffice.core import owner_text
-from backoffice.core.owner_commands import handle_owner_message
+from fakes import owner_cmd as handle_owner_message
 from test_app_live import (APPDIR, BEARER, BOT_TOKEN, HTML, HOOK_SECRET, JS, local, tg_world, tw_world)  # noqa: F401
 
 pytest.importorskip("multipart")

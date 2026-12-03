@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 
 from backoffice.contracts.db import Client, Thread
+from backoffice.contracts.gates import blocked_by
 from backoffice.contracts.llm_steps import ActResult, Classification, Decision, Extraction, SelfCheckResult
 from backoffice.contracts.pipeline import InboundItem, PipelineResult, Toolbox
 from backoffice.contracts.tools import ActionBlocked
@@ -18,7 +19,7 @@ from .decide import decide
 from .safety import inspect_untrusted, redact_secrets
 from .scheduling import (choose_slot, is_day_only, local, render_booking_email, render_clarify_email,
                          render_holding_email, render_offer_question)
-from .executor import resume_unfinished, run_self_check
+from .executor import question_verdict, resume_unfinished, run_self_check
 
 
 def process_input(item: InboundItem, tools: Toolbox) -> PipelineResult:
@@ -42,7 +43,7 @@ def process_input(item: InboundItem, tools: Toolbox) -> PipelineResult:
 def _resume(item: InboundItem, tools: Toolbox) -> PipelineResult | None:
     """Resume, don't re-decide: an unfinished outbox row for this input already holds the decided Action. Re-running
     classify/decide would see our own calendar event as a taken slot. No LLM call. None = nothing to resume."""
-    ctx = A.Ctx(item, tools)
+    ctx = A.Ctx(item, tools, verdict=Decision(action="act", proposed="none", reason="resume"))  # labels follow the stored run
     got = resume_unfinished(tools, item.id, ctx)
     if got is None:
         return None
@@ -85,7 +86,8 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
         audit(tools, item, "history_unavailable", "gmail.get_thread", hfail, "continuing without history", flags)
 
     client_id = 0
-    if item.sender:
+    blocked = blocked_by(item.sender, cfg) if item.source == "email" else ""
+    if item.sender and not blocked:  # a blocked sender gets no client row
         try:
             client_id = tools.store.upsert_client(Client(email=item.sender))
         except Exception:
@@ -94,7 +96,11 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
 
     cls, ext = classify_and_extract(item, clean, tools, subj, history, atext, images)
     audit(tools, item, f"classified:{cls.type}", "", f"confidence {cls.confidence:.2f}", cls.reason or "classifier", flags)
-    if "hidden_text" in flags and cls.type != "spam":  # alert after classification; spam is not worth an owner ping
+    if blocked:  # exec-p4: no-reply / owner blocklist. Only an invoice or receipt may still be logged (never a reply)
+        audit(tools, item, "blocked_sender", "", f"domain {item.sender.rsplit('@', 1)[-1][:80]}", blocked, flags)
+        if cls.type not in ("invoice", "receipt"):
+            return _blocked(ctx, item, tools, cls, ext, blocked, flags)
+    if "hidden_text" in flags and cls.type != "spam" and not blocked:  # alert after classification; spam is not worth an owner ping
         ctx.alert(f"Input {item.id} from {ctx.who} contained hidden text. I ignored it.", "Suspicious email")
 
     if cls.type in ("invoice", "receipt") and R.PAY_RX.search(clean + "\n" + atext) and "payment_detail_change" not in flags:
@@ -107,6 +113,8 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
         ext = ext.model_copy(update={"service": th0.offered_service})  # our stored value, not the email's
 
     decision = decide(cls, ext, flags, tools, item)
+    if blocked and not (decision.action == "act" and decision.proposed == "log_document"):
+        return _blocked(ctx, item, tools, cls, ext, blocked, flags)  # no card, no reply for anything but a logged document
     pend = _pending_for_thread(item, tools) if item.task != "triage" else None
     rec_kind = decision.action == "act" and decision.proposed in R.KINDS - {"log_document"}
     if pend is not None and (decision.proposed == "confirm_booking" or decision.action == "clarify" or rec_kind):
@@ -118,6 +126,7 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
             and th0 is not None and th0.offered_booking_id):
         decision = decision.model_copy(update={"proposed": "reschedule"})  # reply in a reschedule thread: never a 2nd booking
     ctx.flags = flags = list(dict.fromkeys([*flags, *decision.flags]))
+    ctx.verdict = decision  # the executor re-tests this against live acts_alone; no caller flag can grant autonomy
     audit(tools, item, f"decided:{decision.action}/{decision.proposed}", "", decision.needs_owner_because or "",
           decision.reason or "decision", flags)
 
@@ -138,6 +147,7 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
             if decision.action == "act" and decision.proposed in R.KINDS:
                 rec = R.handle(ctx, cls, ext, decision)
                 decision, check, picked, extra = rec.decision, rec.check, rec.picked, rec.extra
+                ctx.verdict = decision
                 offer, svc, offered_booking, result = rec.offer, rec.svc, rec.booking_id, rec.result
             elif decision.action == "act" and decision.proposed == "confirm_booking":
                 svc = cfg.find_service(ext.service or "")
@@ -171,6 +181,7 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
             offer, offered_booking = [], None
             subject = body = ""
             items = []
+    ctx.verdict = decision
     if decision.action == "clarify":
         q = redact_secrets(decision.clarifying_question or "Could you tell us more about what you need?")
         subject = "Re: " + (subj[:100] or "your message")
@@ -182,25 +193,28 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
             why = "self-check failed: " + ("; ".join(check.issues) or "tone/other")
             decision = Decision(action="ask_owner", proposed=decision.proposed, reason=why, needs_owner_because=why,
                                 flags=decision.flags)
+            ctx.verdict = decision
 
     if result is not None:
         pass  # a records handler already acted (and audited each tool call)
     elif decision.action == "act" and svc and slot:
         try:
-            result = A.act_booking(ctx, svc, slot, subject, body, ext.client_name, check=check)
+            result = A.act_booking(ctx, svc, slot, subject, body, ext.client_name, items=items)
         except ActionBlocked as b:  # calendar switched off between the free-slot check and the booking: nothing was written
             if not calendar_hold(b.reason):
                 raise
             decision = _held_decision(b, decision, proposed0)
+            ctx.verdict = decision
             result = A.act_ask_owner(ctx, decision, cls, ext, subj, clean)
     elif decision.action == "act" and item.task == "triage":
         result = A.act_triage(ctx, ext.summary or clean[:500])
     elif decision.action == "clarify":
-        result = A.act_clarify(ctx, subject, body, check=check)
+        result = A.act_clarify(ctx, subject, body)
     elif decision.action == "ignore":
         result = A.act_ignore(ctx)
     else:
-        if decision.action == "ask_owner" and decision.proposed == "holding_reply":
+        if (decision.action == "ask_owner" and decision.proposed == "holding_reply"
+                and "unverified_sender" not in flags):  # a holding mail to a spoofed address would be backscatter (D6)
             _holding(ctx, item, tools, ext, client_id)
         result = A.act_ask_owner(ctx, decision, cls, ext, subj, clean, picked=picked, extra=extra)
     audit(tools, item, f"outcome:{result.outcome}", "", result.detail, result.detail or "final outcome", flags)
@@ -218,6 +232,16 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
     return PipelineResult(input_id=item.id, classification=cls, extraction=ext, decision=decision, self_check=check,
                           act=result, flags=flags, outbound=ctx.outbound, approval_id=result.approval_id,
                           owner_alert=ctx.owner_alert)
+
+
+def _blocked(ctx: A.Ctx, item: InboundItem, tools: Toolbox, cls: Classification, ext: Extraction, why: str,
+             flags: list) -> PipelineResult:
+    decision = Decision(action="ignore", proposed="none", reason=f"blocked sender: {why}", flags=[])
+    ctx.verdict = decision  # authorises the reversible label exactly like act_ignore
+    result = A.act_blocked(ctx, why)
+    audit(tools, item, f"outcome:{result.outcome}", "", result.detail, "blocked sender: nothing sent, no owner card", flags)
+    return PipelineResult(input_id=item.id, classification=cls, extraction=ext, decision=decision, act=result,
+                          flags=flags, outbound=ctx.outbound, owner_alert=ctx.owner_alert)
 
 
 def _held_decision(b: ActionBlocked, decision: Decision, proposed: str) -> Decision:
@@ -278,6 +302,7 @@ def _stop_on_no(ctx: A.Ctx, item: InboundItem, tools: Toolbox, cls: Classificati
             except Exception:
                 pass
     audit(tools, item, "client_said_no", "", "thread stopped; no reply sent", why, ctx.flags)
+    ctx.verdict = question_verdict(why, "ignore")
     result = A.act_stop(ctx)
     audit(tools, item, f"outcome:{result.outcome}", "", result.detail, "stopped; nothing sent", ctx.flags)
     decision = Decision(action="ignore", proposed="none", reason=why)
@@ -328,7 +353,7 @@ def _holding(ctx: A.Ctx, item: InboundItem, tools: Toolbox, ext: Extraction, cli
         if not chk.passed:
             ctx.holding_note = "failed: self-check failed"
             return
-        A.act_holding_reply(ctx, subject, body, check=chk)
+        A.act_holding_reply(ctx, subject, body)
     except Exception as e:
         ctx.holding_note = f"failed: error ({type(e).__name__})"
 

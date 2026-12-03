@@ -37,4 +37,5 @@ trust:
   known_contacts: []
 demo_mode: {enabled: false, minutes_per_day: 2}
 email_rate_limit_per_hour: 20
+blocklist: []
 ai_disclosure: "This message was sent by an AI assistant on behalf of Glow Studio Lagos."

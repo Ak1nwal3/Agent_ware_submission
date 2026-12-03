@@ -50,10 +50,8 @@ class NullSheets:
 class GoogleSheetsClient:
     def __init__(self, service=None, store=None):
         if service is None:
-            from googleapiclient.discovery import build
-            from .google_auth import BASE_SCOPES, SHEETS_SCOPE, get_credentials
-            service = build("sheets", "v4", credentials=get_credentials(BASE_SCOPES + [SHEETS_SCOPE]),
-                            cache_discovery=False)
+            from .google_auth import BASE_SCOPES, SHEETS_SCOPE, build_service, get_credentials
+            service = build_service("sheets", "v4", get_credentials(BASE_SCOPES + [SHEETS_SCOPE]))
         self._svc, self._store = service, store
 
     def _lookup(self):

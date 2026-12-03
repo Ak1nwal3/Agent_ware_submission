@@ -14,7 +14,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from backoffice.contracts.config import PROTECTED_PATHS, SETUP_FIELDS, BusinessConfig, ConfigDraft, FieldChange, Service
+from backoffice.contracts.config import DRAFT_FORBIDDEN, PROTECTED_PATHS, SETUP_FIELDS, BusinessConfig, ConfigDraft, FieldChange, Service
 from backoffice.contracts.pipeline import InboundItem, Toolbox
 from backoffice.core.audit import audit
 from backoffice.core.executor import notify_owner
@@ -333,7 +333,7 @@ def changes_from_sections(staged: dict[str, dict], cfg: BusinessConfig) -> list[
     out: list[FieldChange] = []
 
     def add(path: str, value) -> None:
-        if path in PROTECTED_PATHS or path not in SETUP_FIELDS:
+        if path in PROTECTED_PATHS or path in DRAFT_FORBIDDEN or path not in SETUP_FIELDS:
             return
         out.append(_change(path, value))
 

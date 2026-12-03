@@ -11,9 +11,9 @@ from fakes import NOW, load_cfg, make_toolbox
 
 from backoffice.contracts.config import ConfigExtraction, ServiceDraft
 from backoffice.contracts.tools import OwnerInbound
-from backoffice.onboarding import (
-    handle_approval_reply, handle_owner_message, handle_undo, pending_draft,
-)
+from backoffice.onboarding import pending_draft
+from fakes import onboarding_entries
+handle_owner_message, handle_approval_reply, handle_undo = onboarding_entries()
 
 OWNER = "whatsapp:+2348000000000"
 
@@ -133,15 +133,16 @@ def test_undo_with_no_versions_is_one_reply_and_audited_ignored():
     assert tb.store.list_config_versions() == [] and tb.store.get_config() is None
 
 
-def test_duplicate_approve_applies_once_and_sends_no_second_ack():
+def test_duplicate_approve_applies_once_and_replies_already_approved():
     tb = make_toolbox(braids_script())
     handle_owner_message(inbound("Braids are now 16,000 for 2 hours"), tb)
     first = handle_approval_reply(1, "1", inbound("1", message_id="w2"), tb)
     alerts_after_first = len(tb.owner_fake.alerts)
     second = handle_approval_reply(1, "1", inbound("1", message_id="w3"), tb)
 
-    assert first.applied and second.applied is False and second.reply == ""
-    assert len(tb.owner_fake.alerts) == alerts_after_first  # no new apply ack
+    assert first.applied and second.applied is False and "#1 already approved" in second.reply
+    assert len(tb.owner_fake.alerts) == alerts_after_first + 1  # only the "already approved" reply, no second apply ack
+    assert "already approved" in tb.owner_fake.alerts[-1] and "Done (draft" not in tb.owner_fake.alerts[-1]
     assert len(tb.store.list_config_versions()) == 1
     assert tb.store.get_config().find_service("Braids").price == 16000
     assert tb.store.get_approval(1).decision == "approved"

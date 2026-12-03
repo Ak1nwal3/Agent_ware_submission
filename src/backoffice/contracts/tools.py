@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Literal, Protocol, TypeVar
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 if TYPE_CHECKING:
     from .llm_steps import ResearchResult
@@ -19,6 +19,9 @@ class Attachment(BaseModel):
     data: bytes = b""
 
 
+MailAuth = Literal["pass", "fail", "none"]
+
+
 class MailMessage(BaseModel):
     id: str
     thread_id: str
@@ -30,6 +33,10 @@ class MailMessage(BaseModel):
     attachments: list[Attachment] = []
     received_at: datetime
     from_me: bool = False  # sent by the business mailbox (set by get_thread)
+    # exec-p4: Gmail's own verdict on the From header. "none" = no usable header, never "pass" by default.
+    auth: MailAuth = "none"
+    auth_detail: str = Field("", max_length=200)  # built from parsed tokens only
+    reply_to: str = ""  # parsed Reply-To address, lower case. Shown to the owner, NEVER a recipient (rule 3)
 
 
 # Allow-list only: no TRASH/SPAM/INBOX-removal or delete-like label can be expressed (rule 4).
@@ -37,6 +44,7 @@ MailLabel = Literal[
     "backoffice/booking", "backoffice/reschedule", "backoffice/cancel", "backoffice/quote",
     "backoffice/invoice", "backoffice/receipt", "backoffice/question", "backoffice/complaint",
     "backoffice/refund", "backoffice/spam", "backoffice/needs-owner",
+    "backoffice/blocked",  # exec-p4
 ]
 
 
@@ -73,7 +81,7 @@ class CalendarEvent(BaseModel):
 
 
 class CalendarClient(Protocol):
-    def is_free(self, start: datetime, end: datetime) -> bool: ...
+    def is_free(self, start: datetime, end: datetime, ignore_event_id: str | None = None) -> bool: ...  # ignore_event_id: our own event does not count (exec-p3 resume)
     def find_free_slots(self, day: datetime, minutes: int, limit: int = 3) -> list[datetime]: ...
     def create_event(self, event: CalendarEvent) -> str: ...  # returns event id
     def move_event(self, event_id: str, start: datetime, end: datetime) -> None: ...
@@ -91,6 +99,17 @@ class MediaItem(BaseModel):
     data: bytes = b""
 
 
+class OwnerProof(BaseModel):
+    """Minted by core.proof.mint_proof() only, after an edge check passed (exec-p4). The MAC covers
+    channel|subject|issued_at|nonce with a per-process random key, so a proof never survives a restart."""
+    model_config = ConfigDict(frozen=True)
+    channel: Literal["telegram", "twilio", "web"]
+    subject: str  # telegram: "telegram:<id>", twilio: "whatsapp:+...", web: "web:owner"
+    issued_at: datetime  # tz-aware UTC, wall clock (never the demo clock)
+    nonce: str = Field(min_length=16, max_length=64)
+    mac: str = Field(min_length=64, max_length=64)  # hex HMAC-SHA256
+
+
 class OwnerInbound(BaseModel):
     message_id: str = ""  # audit key + dedupe of webhook retries. Twilio MessageSid, or "tg:<update_id>" (set by parse_inbound)
     from_number: str  # sender identity: "whatsapp:+234..." (Twilio) or "telegram:<user_id>" (Telegram)
@@ -98,6 +117,7 @@ class OwnerInbound(BaseModel):
     media: list[MediaItem] = []
     received_at: datetime
     replied_to_sid: str = ""  # reply target: Twilio OriginalRepliedMessageSid / Telegram reply_to_message.message_id, "" if none
+    proof: OwnerProof | None = None  # exec-p4: set by app.py after the edge check; parse_inbound never sets it
 
 
 class Button(BaseModel):

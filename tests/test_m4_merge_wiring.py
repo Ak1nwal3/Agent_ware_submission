@@ -9,7 +9,7 @@ from fakes import NOW, make_toolbox, pending_booking_approval, seed_booking, see
 from backoffice.contracts.tools import OwnerInbound
 from backoffice.core import owner_commands, owner_mail, proactive
 from backoffice.core import owner_text as OT
-from backoffice.core.owner_commands import handle_owner_message
+from fakes import owner_cmd as handle_owner_message
 
 _ids = itertools.count(1)
 

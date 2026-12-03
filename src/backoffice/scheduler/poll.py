@@ -14,35 +14,54 @@ from ..contracts.tools import ActionBlocked
 log = logging.getLogger("poll")
 
 
-def _done(rows, unfinished: bool = False) -> bool:
-    """Done only with a final outcome other than 'paused'. Audit rows without one count as done only when the
-    outbox has no unfinished row for the message; otherwise it is re-run so the executor resumes or marks it stuck."""
+def _done(rows, unfinished: bool = False, has_ob: bool = True) -> bool:
+    """Done only with a final outcome other than 'paused' (or a pipeline 'failed' row, already alerted). Audit rows
+    without one count as done only when the outbox has no unfinished row for the message; otherwise it is re-run
+    so the executor resumes or marks it stuck."""
+    if any(r.decision == "failed" for r in rows):
+        return not unfinished  # unfinished outbox rows still get their re-run (capped/stuck are handled by the caller)
     finals = [r.decision for r in rows if r.decision.startswith("outcome:")]
     if not finals:
-        return bool(rows) and not unfinished
+        return bool(rows) and has_ob and not unfinished  # rows but no outbox row = crashed early, not done
     return finals[-1] != "outcome:paused"
 
 
 MAX_RERUNS = 3  # an input whose outbox rows were claimed more than 1 + MAX_RERUNS times is given up on
 
 
-def _unfinished_inputs(tools) -> tuple[set[str], set[str], set[str]]:
-    """(input_ids to re-run, input_ids given up on, input_ids with a stuck row). A failed+stuck row is FINAL: ANY
-    stuck row makes its input done (never re-run, never re-classified; the owner was already alerted).
-    Running, pending and plain-failed rows are unfinished; their `attempts` count the re-runs.
-    A store without an outbox (minimal fake) has none."""
+def _outbox_state(tools, input_id: str) -> tuple[bool, bool, bool, bool]:
+    """(has any outbox row, unfinished, capped, stuck) for one input. A failed+stuck row is FINAL: ANY stuck row
+    makes its input done (never re-run; the owner was already alerted). Running, pending and plain-failed rows are
+    unfinished; their `attempts` count the re-runs. A store without an outbox (minimal fake) has none."""
     try:
-        rows = [e for e in tools.store.outbox_list("!done", 100000) if e.input_id]
+        rows = tools.store.outbox_for_input(input_id)
     except Exception:
-        return set(), set(), set()
-    unfinished, capped, stuck = set(), set(), set()
-    for e in rows:
-        if e.status == "failed" and e.result.get("stuck"):
-            stuck.add(e.input_id)
-        if e.status == "done" or (e.status == "failed" and e.result.get("stuck")):
-            continue
-        (capped if e.attempts > MAX_RERUNS else unfinished).add(e.input_id)
-    return unfinished - capped - stuck, capped - stuck, stuck
+        return False, False, False, False
+    stuck = any(e.status == "failed" and e.result.get("stuck") for e in rows)
+    live = [e for e in rows if e.status != "done" and not (e.status == "failed" and e.result.get("stuck"))]
+    capped = any(e.attempts > MAX_RERUNS for e in live)
+    return bool(rows), bool(live) and not capped and not stuck, capped and not stuck, stuck
+
+
+def _give_up(tools, m) -> None:
+    """R3-N4: the pipeline left no outcome and no outbox row twice. One audit row, one owner alert, never again."""
+    if _kv_get(tools, f"give_up:{m.id}"):
+        return
+    _kv_set(tools, f"give_up:{m.id}", "1")
+    try:
+        from ..core.audit import audit
+        audit(tools, InboundItem(id=m.id, source="email", sender=m.sender, subject=m.subject,
+                                 received_at=m.received_at), "outcome:failed", "poll",
+              "pipeline did not finish twice", "no outcome and no outbox row after a re-run")
+    except Exception:
+        pass
+    try:
+        from ..core import executor
+        executor.notify_owner(
+            tools, f"I could not process the email \"{m.subject}\" (id {m.id}); it needs you.",
+            origin="scheduler", purpose="alert", reason="pipeline did not finish", swallow=True)
+    except Exception:
+        log.exception("give-up alert failed")
 
 
 def _alert_capped(tools, m) -> None:
@@ -116,24 +135,31 @@ def poll_once(tools: Toolbox) -> int:
         return 0
     if _kv_get(tools, "poll_skip"):
         _kv_set(tools, "poll_skip", "")
-    unfinished, capped, stuck = _unfinished_inputs(tools)
     for m in msgs:
         try:
-            if m.id in stuck:
+            has_ob, unfinished, capped, stuck = _outbox_state(tools, m.id)
+            if stuck:
                 continue
-            if m.id in capped:  # no progress after MAX_RERUNS re-runs: stop, say so once (monitor card shows it too)
+            if capped:  # no progress after MAX_RERUNS re-runs: stop, say so once (monitor card shows it too)
                 if not _kv_get(tools, f"rerun_capped:{m.id}"):
                     _kv_set(tools, f"rerun_capped:{m.id}", "1")
                     _audit_once(tools, m.id, "rerun_capped", "poll", f"gave up after {MAX_RERUNS} re-runs",
                                 "no progress; needs the owner", m.subject)
                     _alert_capped(tools, m)
                 continue
-            if _done(tools.store.audit_rows(m.id), m.id in unfinished):  # idempotent
+            rows = tools.store.audit_rows(m.id)
+            if _done(rows, unfinished, has_ob):  # idempotent
                 continue
+            if rows and not has_ob:  # R3-N4: crashed before any outbox row; re-run once, then give up
+                if _kv_get(tools, f"rerun_np:{m.id}"):
+                    _give_up(tools, m)
+                    continue
+                _kv_set(tools, f"rerun_np:{m.id}", "1")
             item = InboundItem(id=m.id, source="email", sender=m.sender, subject=m.subject,
                                body_text=m.body_text, body_html=m.body_html,
                                attachments=m.attachments, received_at=m.received_at,
-                               thread_id=m.thread_id)
+                               thread_id=m.thread_id, auth=m.auth, auth_detail=m.auth_detail,
+                               reply_to=m.reply_to)
             process_input(item, tools)
             done += 1
         except Exception:

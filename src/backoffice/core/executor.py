@@ -18,17 +18,17 @@ from typing import Any, Callable
 
 from pydantic import BaseModel
 
-from backoffice.contracts.actions import (POLICY, Action, ActionOutcome, BookArgs, CancelArgs, ConfigChangeArgs,
-                                          DocsAppendArgs, EmailCustomersBatchArgs, MailboxArgs, OwnerNotifyArgs,
-                                          RescheduleArgs, SendReplyArgs, SetPauseArgs, SheetsRowArgs)
+from backoffice.contracts.actions import (POLICY, Action, ActionOutcome, ApprovedAction, BookArgs, CancelArgs,
+                                          ConfigChangeArgs, DocsAppendArgs, EmailCustomersBatchArgs, MailboxArgs,
+                                          OwnerNotifyArgs, RescheduleArgs, SendReplyArgs, SetPauseArgs, SheetsRowArgs)
 from backoffice.contracts.config import ConfigDraft, ConfigVersion, SETUP_FIELDS, BusinessConfig
 from backoffice.contracts.db import Booking, OutboxEntry, OutboxStep
-from backoffice.contracts.gates import check_send
-from backoffice.contracts.llm_steps import ActResult, SelfCheckResult
+from backoffice.contracts.gates import ACTION_AUTONOMY, blocked_by, check_send, is_trusted_sender
+from backoffice.contracts.llm_steps import ActResult, Decision, SelfCheckResult
 from backoffice.contracts.pipeline import InboundItem, OutboundAction, Toolbox
-from backoffice.contracts.tools import ActionBlocked, CalendarEvent, SendResult
+from backoffice.contracts.tools import ActionBlocked, CalendarEvent, OwnerProof, SendResult
 
-from . import owner_buttons as OB, owner_text as OT
+from . import owner_buttons as OB, owner_text as OT, proof as proof_mod
 from .audit import audit
 from .blocked import blocked_text, calendar_hold, is_pause_like
 from .scheduling import clean_name
@@ -37,6 +37,31 @@ from .selfcheck import self_check
 _FIELD = {"recipient": "right_customer", "price": "price_matches_list", "disclosure": "ai_disclosure_present",
           "slot_free": "slot_free", "tone": "tone_polite", "secrets": "no_secrets_or_forbidden_recipients"}
 _TEXT = {"tone": "tone not polite"}
+
+
+@dataclass
+class AskInfo:
+    """What the owner card and the stored ApprovedAction need besides the Action itself (exec-p3 2.1)."""
+    summary: str = ""
+    reason: str = ""
+    why: str = ""  # human sentence for the card (Decision.needs_owner_because or reason)
+    type: str = "unclear"
+    proposed: str = ""
+    snippet: str = ""
+    flags: list[str] = field(default_factory=list)
+    holding_note: str = ""
+    holding_sent: bool = False
+    picked_slot: bool = False
+    message_id: str = ""
+    subject: str = ""
+    client_name: str | None = None
+    service: str | None = None
+    requested_start: datetime | None = None  # display copy only
+    requested_end: datetime | None = None
+    extra: dict = field(default_factory=dict)  # display copy only (booking_id ...)
+    auth: str = "none"  # exec-p4: Gmail's verdict on the From header, shown on the card
+    auth_detail: str = ""
+    reply_to_header: str = ""  # Reply-To address when it differs from the sender; display only
 
 
 @dataclass
@@ -53,6 +78,12 @@ class Ctx:
     owner_res: Any = None  # SendResult of the last owner message (its sid maps swipe-replies to tasks)
     origin: str = "email"
     input_id: str = ""  # outbox key material when it differs from the item id (approval runs: "approval:<id>")
+    # exec-p3: the ONLY two sources of authority. verdict = the gated Decision of this input (re-tested against live
+    # acts_alone); approval_id = set by approvals.execute_approved only (the executor verifies the stored, hashed approval).
+    verdict: Decision | None = None
+    approval_id: int | None = None
+    # exec-p4: the owner proof of the command this Ctx was built under (None outside any command = no authority)
+    proof: OwnerProof | None = field(default_factory=proof_mod.current)
 
     @property
     def key_id(self) -> str:
@@ -122,13 +153,22 @@ def check_reasons(chk: SelfCheckResult) -> list[str]:
 
 def run_self_check(item: InboundItem, tools: Toolbox, *, to: str, body: str, line_items=(), slot=None,
                    raise_on_error: bool = False, flags=(), ok_reason: str = "all checks passed",
-                   audit_row: bool = True, audit_item: InboundItem | None = None) -> SelfCheckResult:
-    """The one self-check helper: code checks + one tone LLM call, plus the `self_check:pass|fail` audit row."""
-    chk = self_check(item, tools, to=to, body=body, line_items=line_items, slot=slot, raise_on_error=raise_on_error)
+                   audit_row: bool = True, audit_item: InboundItem | None = None,
+                   own_event_id: str | None = None, skip_tone: bool = False) -> SelfCheckResult:
+    """The one self-check helper: code checks + one (cached) tone LLM call, plus the `self_check:pass|fail` audit row."""
+    chk = self_check(item, tools, to=to, body=body, line_items=line_items, slot=slot, raise_on_error=raise_on_error,
+                     own_event_id=own_event_id, skip_tone=skip_tone)
     if audit_row:
         audit(tools, audit_item or item, "self_check:" + ("pass" if chk.passed else "fail"), "",
               chk.model_dump_json(), "; ".join(chk.issues) or ok_reason, flags)
     return chk
+
+
+def question_verdict(reason: str, action: str = "clarify") -> Decision:
+    """The only hand-made verdict allowed: a question or a stop, never an action (cannot be "act")."""
+    if action not in ("clarify", "ignore"):
+        raise ValueError(action)
+    return Decision(action=action, proposed="clarify" if action == "clarify" else "none", reason=reason)
 
 
 def notify_owner(tools: Toolbox, text: str, buttons=None, *, item: InboundItem | None = None, ctx: Ctx | None = None,
@@ -274,7 +314,6 @@ class _H:
     ctx: Ctx
     raw: bool  # no caller ctx: bare tool call, the caller audits (matches pre-P1 callers without Ctx)
     reason: str
-    check: SelfCheckResult | None
     row: OutboxEntry | None = None  # None = bypassed (no outbox row)
 
     @property
@@ -639,12 +678,20 @@ def _h_config(h: _H) -> ActionOutcome:
     a, t = h.args, h.tools
     from backoffice.onboarding import apply as ap  # lazy: onboarding imports core; ap.draft_from/apply_draft are the seams
     now, before, approval, apply = t.clock.now(), None, None, a.op == "apply"
+    claimed = False
     try:
         if apply:
             approval = t.store.get_approval(a.draft_id)
             if h.row is None or not h.row.steps:  # rule 14: only the named, still-pending draft (first run only)
                 if approval is None or approval.id != a.draft_id or approval.decision != "pending":
                     return ActionOutcome(status="refused", reasons=["draft mismatch or not pending"])
+
+            def _claim():  # CAS: two applies (or an apply and a reject) cannot both win
+                if not t.store.decide_approval_if_pending(approval.id, "approved", now):
+                    raise RuntimeError("draft already decided")
+                return True
+            h.step("claim_draft", False, _claim)
+            claimed = True
         else:
             last = t.store.get_config_version(a.version_id)
             if last is None:
@@ -665,7 +712,6 @@ def _h_config(h: _H) -> ActionOutcome:
             created_at=now, before=before, after=new.model_dump(mode="json"),
             approval_id=approval.id if apply else None, source=source)))
         if apply:
-            h.step("decide_approval", False, lambda: t.store.decide_approval(approval.id, "approved", now))
             return _done(config=new, version_id=vid, draft=draft)
         return _done(config=new, version_id=vid)
     except Exception as e:  # never a partial apply
@@ -674,12 +720,69 @@ def _h_config(h: _H) -> ActionOutcome:
                 t.store.save_config(BusinessConfig.model_validate(before))
         except Exception:
             pass
+        if claimed:
+            try:
+                t.store.reopen_approval(approval.id, "approved")  # nothing applied: the draft is pending again
+            except Exception:
+                pass
         if h.row is not None:
             h.row.steps = []
         return ActionOutcome(status="failed", reasons=[type(e).__name__], result={"exc": e})
 
 
+def _h_blocklist(h: _H) -> ActionOutcome:
+    """Owner-only, applied at once (decision b). Set semantics: no row, so a duplicate add / absent remove is `done`
+    with changed=False. Never half-applied: any failure restores the config read first."""
+    a, t = h.args, h.tools
+    from backoffice.onboarding import apply as ap  # lazy: onboarding imports core
+    before = ap.current_config(t)
+    cur = list(before.blocklist)
+    if a.op == "add":
+        if a.entry in cur:
+            return _done(changed=False, blocklist=cur)
+        probe = before.model_copy(update={"blocklist": [a.entry]})
+        own = [before.contact.email, *before.trust.known_contacts]
+        probe_addr = a.entry if not a.entry.startswith("@") else "probe" + a.entry
+        if is_trusted_sender(probe_addr, before) or any(c and "@" in c and blocked_by(c, probe) for c in own):
+            return ActionOutcome(status="refused", reasons=["own address"])
+        if len(cur) >= 200:
+            return ActionOutcome(status="refused", reasons=["limit"])
+        new_list = sorted({*cur, a.entry})
+    else:
+        if a.entry not in cur:
+            return _done(changed=False, blocklist=cur)
+        new_list = [e for e in cur if e != a.entry]
+    now = t.clock.now()
+    try:
+        new = before.model_copy(update={"blocklist": new_list})
+        t.store.save_config(new)
+        t.store.add_config_version(ConfigVersion(created_at=now, before=before.model_dump(mode="json"),
+                                                 after=new.model_dump(mode="json"), approval_id=None,
+                                                 source=f"blocklist:{a.op}:{a.entry}"))
+        t.config = new
+    except Exception as e:
+        try:
+            t.store.save_config(before)
+            t.config = before
+        except Exception:
+            pass
+        return ActionOutcome(status="failed", reasons=[type(e).__name__], result={"exc": e})
+    audit(t, h.ctx.item, "blocklist_changed", "blocklist_change", f"{a.op} {a.entry}", "owner command", ())
+    return _done(changed=True, blocklist=new_list, config=new)
+
+
+def _h_service_switch(h: _H) -> ActionOutcome:
+    a, t = h.args, h.tools
+    key = f"svc_off:{a.service}"
+    was_off = t.store.kv_get(key) == "1"
+    if was_off == (not a.on):
+        return _done(changed=False, service=a.service, on=a.on)
+    t.store.kv_set(key, "" if a.on else "1")
+    return _done(changed=True, service=a.service, on=a.on)
+
+
 _HANDLERS: dict[str, Callable[[_H], ActionOutcome]] = {
+    "blocklist_change": _h_blocklist, "service_switch": _h_service_switch,
     "book": _h_book, "reschedule": _h_reschedule, "cancel": _h_cancel, "send_reply": _h_send_reply,
     "mailbox": _h_mailbox, "sheets_row": _h_sheets, "owner_notify": _h_owner_notify, "set_pause": _h_set_pause,
     "email_customers_batch": _h_batch, "docs_append": _h_docs, "config_change": _h_config,
@@ -724,46 +827,167 @@ def _precheck(hx: _H, row: OutboxEntry | None) -> ActionOutcome | None:
     return None
 
 
-def _body(hx: _H, row: OutboxEntry | None, check, autonomy_decided: bool) -> ActionOutcome:
+def _policy_key(action: Action) -> str | None:
+    pol = POLICY[action.kind]
+    if action.kind == "send_reply":
+        return pol.autonomy_by_reply_type.get(action.args.reply_type)
+    return pol.autonomy
+
+
+def _approved(hx: _H) -> bool:
+    """ctx.approval_id is authority only if the stored approval is claimed (approved/edited), its action_json still hashes
+    to action_hash, and the action asked for IS what the owner saw (Approve) or the recorded Edit reply."""
+    ctx, t = hx.ctx, hx.tools
+    try:
+        ap = t.store.get_approval(ctx.approval_id)
+        if (ap is None or ap.decision not in ("approved", "edited") or not ap.action_json
+                or hashlib.sha256(ap.action_json.encode()).hexdigest() != ap.action_hash):
+            return False
+        if POLICY[hx.action.kind].tier == "reversible":
+            return True
+        aa = ApprovedAction.model_validate_json(ap.action_json)
+        if ap.decision == "approved":
+            return aa.args is not None and aa.args == hx.action.args
+        a = hx.action
+        return (a.kind == "send_reply" and a.provenance.kind == "approval_edit" and a.provenance.ref == str(ap.id)
+                and bool(aa.reply_to)
+                and a.args.to.strip().lower() == aa.reply_to.strip().lower())
+    except Exception:
+        return False
+
+
+def _authorised(hx: _H) -> bool:
+    """exec-p3 section 4: autonomy comes only from an approval id (verified above) or the gate verdict (acts_alone is
+    re-tested from live config). No caller flag exists."""
+    action, ctx, cfg = hx.action, hx.ctx, hx.tools.config
+    key, kind = _policy_key(action), action.kind
+    if key is None:
+        return True  # owner command / system action
+    if ctx.approval_id is not None and _approved(hx):
+        return True
+    alone = key in cfg.autonomy.acts_alone and key not in cfg.autonomy.never
+    v = ctx.verdict
+    if POLICY[kind].tier == "reversible":  # labelling / logging follows a decision of gate(), whatever it was
+        return v is not None or (action.origin == "scheduler" and alone)
+    if v is None:
+        return action.origin == "scheduler" and alone
+    if v.action == "act" and ACTION_AUTONOMY.get(v.proposed) == key:
+        return alone
+    rt = action.args.reply_type if kind == "send_reply" else ""
+    return ((v.action == "clarify" and rt == "clarify")  # a question is not an action: gate() never tested acts_alone for it
+            or (v.action == "ask_owner" and v.proposed == "holding_reply" and rt == "holding"))  # fixed complaint/refund mail
+
+
+def _proof_refusal(action: Action, ctx: Ctx, tools: Toolbox) -> str | None:
+    """exec-p4 3.3 executor gate: None = fine, else the refusal code. A row with a done step is a resume of an already
+    authorised run and passes."""
+    from backoffice.contracts.actions import needs_owner_proof
+    if not needs_owner_proof(action):
+        return None
+    try:
+        row = tools.store.outbox_get(_key(action)) if POLICY[action.kind].outbox and action.input_id else None
+    except Exception:
+        row = None
+    if row is not None and any(s.state == "done" for s in row.steps):
+        return None
+    if action.kind in ("mailbox", "sheets_row", "docs_append"):  # labels / records: the run was accepted at its start
+        code = proof_mod.check_running(tools, ctx.proof)
+        if code is not None:  # refused anyway: tell the owner once (alerts are keyed per input)
+            ctx.alert(f"I could not finish a record step for {ctx.who}: your approval no longer counts. "
+                      "The customer email was not affected.", "Needs your attention")
+        return code
+    return proof_mod.check(tools, ctx.proof)
+
+
+def _own_event(row: OutboxEntry | None, action: Action, tools: Toolbox) -> str | None:
+    """The calendar event this row already made or moved: counts as ours, not as a clash, when a resume re-checks the slot."""
+    if row is None:
+        return None
+    done = {s.name: s.value for s in row.steps if s.state == "done"}
+    if action.kind == "book" and done.get("create_event"):
+        return str(done["create_event"])
+    if action.kind == "reschedule" and "move_event" in done:
+        b = tools.store.get_booking(action.args.booking_id)
+        return b.calendar_event_id if b is not None else None
+    return None
+
+
+def _body(hx: _H, row: OutboxEntry | None) -> ActionOutcome:
     action, tools, kind, cfg = hx.action, hx.tools, hx.action.kind, hx.tools.config
     pol, it = POLICY[kind], hx.ctx.item
-    resumed = bool(row and row.steps)  # already authorised: only pause / rate limit are re-checked
-    key = pol.autonomy
-    if kind == "send_reply":
-        key = pol.autonomy_by_reply_type.get(action.args.reply_type)
-    if not resumed and key and not autonomy_decided and (key in cfg.autonomy.never or key not in cfg.autonomy.acts_alone):
-        return ActionOutcome(status="queued", reasons=[f"{key} is not in acts_alone"])
+    resumed = bool(row and row.steps)  # a row with steps was authorised before its first step: only the checks re-run
+    if not resumed and not _authorised(hx):
+        if hx.ctx.approval_id is not None:  # inside an approval run: never queue a nested approval
+            return ActionOutcome(status="refused", reasons=["approval not verified"])
+        return ActionOutcome(status="queued", reasons=[f"{_policy_key(action)} is not in acts_alone"])
     if (pre := _precheck(hx, row)) is not None:
         return pre
-    if not resumed:
-        if pol.checks:
-            if check is None:
-                check = run_self_check(it, tools, flags=hx.ctx.flags, **_check_args(action, it))
-            wanted = pol.checks + (("slot_free",) if kind == "send_reply" and action.args.slot else ())
-            failed = [c for c in wanted if not getattr(check, _FIELD[c])]
-            if failed:
-                why = [i for i in check.issues] + [_TEXT[c] for c in failed if c in _TEXT]
-                return ActionOutcome(status="refused", reasons=why or [f"{c} check failed" for c in failed], check=check)
-        if kind in ("send_reply", "email_customers_batch"):  # pure sends: disclosure named here
-            try:
-                check_send(tools.store, cfg, tools.clock, _body_of(action))
-            except ActionBlocked as b:
-                audit(tools, it, "tool_blocked", "gmail.send", f"{type(b).__name__}: {b}",
-                      f"{hx.reason or kind} (blocked: {b.reason})", hx.ctx.flags)
-                return ActionOutcome(status="refused", reasons=[b.reason], check=check, result={"exc": b})
+    sent = bool(row and any(s.name in _SENDS and s.state == "done" for s in row.steps))  # the email left: only records remain
+    check = None
+    if pol.checks and not sent:
+        ca = _check_args(action, it)
+        if resumed:  # same body that passed tone before step one (no new LLM call); our own event is not a clash
+            ca = {**ca, "own_event_id": _own_event(row, action, tools), "skip_tone": True}
+        check = run_self_check(it, tools, flags=hx.ctx.flags, **ca)
+        wanted = pol.checks + (("slot_free",) if kind == "send_reply" and action.args.slot else ())
+        failed = [c for c in wanted if not getattr(check, _FIELD[c])]
+        if failed:
+            why = [i for i in check.issues] + [_TEXT[c] for c in failed if c in _TEXT]
+            why = why or [f"{c} check failed" for c in failed]
+            if resumed:  # never half-send: no email, row failed (not stuck), the owner is told once
+                hx.ctx.alert(f"I could not finish {kind} for {hx.ctx.who}: {'; '.join(why)}. "
+                             + (f"A calendar event exists (id {ca.get('own_event_id') or 'unknown'}), no email was sent. Delete it before approving a replacement." if kind in ("book", "reschedule") else
+                                "No email was sent."), "Needs your attention")
+                return ActionOutcome(status="refused", reasons=why, check=check, result={"resume_refused": True})
+            return ActionOutcome(status="refused", reasons=why, check=check)
+    if not sent and kind in ("send_reply", "book", "reschedule", "cancel", "email_customers_batch"):
+        to = (_check_args(action, it) or {}).get("to") or ""
+        if why := blocked_by(to, cfg):  # a card made before the block: never email a blocked sender, say why plainly
+            if resumed:  # never leave a resume silently refused: alert once, row is terminal
+                hx.ctx.alert(f"I could not finish {kind} for {hx.ctx.who}: the address is now blocked. "
+                             + (f"A calendar event exists (id {_own_event(row, action, tools) or 'unknown'}), no email was sent. Delete it if needed."
+                                if kind in ("book", "reschedule") else "No email was sent."), "Needs your attention")
+                return ActionOutcome(status="refused", reasons=[f"{why} (blocked sender)"], result={"resume_refused": True})
+            return ActionOutcome(status="refused", reasons=[f"{why} (blocked sender)"])
+    if not resumed and kind in ("send_reply", "email_customers_batch"):  # pure sends: disclosure named here
+        try:
+            check_send(tools.store, cfg, tools.clock, _body_of(action))
+        except ActionBlocked as b:
+            audit(tools, it, "tool_blocked", "gmail.send", f"{type(b).__name__}: {b}",
+                  f"{hx.reason or kind} (blocked: {b.reason})", hx.ctx.flags)
+            return ActionOutcome(status="refused", reasons=[b.reason], check=check, result={"exc": b})
     o = _HANDLERS[kind](hx)
     return o.model_copy(update={"check": check}) if check is not None and o.check is None else o
 
 
-def _fanout(action: Action, tools: Toolbox, it: InboundItem, check, autonomy_decided: bool, reason: str) -> ActionOutcome:
+def _queue(hx: _H, row: OutboxEntry | None, ask: AskInfo | None, o: ActionOutcome) -> ActionOutcome:
+    """exec-p3 2.1: a queued side effect becomes a hash-bound approval (created here, once per outbox row) and a card."""
+    if POLICY[hx.action.kind].tier != "side_effect":
+        return o
+    prior = (row.result or {}).get("approval_id") if row is not None else None
+    if prior:
+        return o.model_copy(update={"approval_id": prior})
+    from . import approvals as AP  # lazy: approvals imports this module
+    try:
+        ap = AP.create(hx.ctx, hx.action.args, ask or AskInfo())
+    except Exception as e:
+        audit(hx.tools, hx.ctx.item, "tool_error", "store.add_approval", type(e).__name__, "create approval", hx.ctx.flags)
+        return o
+    try:
+        AP.announce(hx.ctx, ap, AP.card_text(hx.tools, ap))
+    except Exception as e:
+        audit(hx.tools, hx.ctx.item, "tool_error", "owner.send", type(e).__name__, "approval card", hx.ctx.flags)
+    return o.model_copy(update={"approval_id": ap.id})
+
+
+def _fanout(action: Action, tools: Toolbox, it: InboundItem, reason: str) -> ActionOutcome:
     """NIT 2: one execute per recipient (own self-check, send gate, outbox row). A stop leaves the rest untried."""
     a = action.args
     sent, already, failed, blocked, remaining, stop = [], [], [], [], [], ""
     for i, to in enumerate(a.recipients):
         rit = it.model_copy(update={"sender": to})
         sub = action.model_copy(update={"args": a.model_copy(update={"recipients": [to]})})
-        o = execute(sub, tools, ctx=Ctx(rit, tools, origin=action.origin), check=check if len(a.recipients) == 1 else None,
-                    autonomy_decided=autonomy_decided, reason=reason, _sub=True)
+        o = execute(sub, tools, ctx=Ctx(rit, tools, origin=action.origin), reason=reason, _sub=True)
         if o.status == "done":
             (already if o.replayed else sent).append(to)  # replayed = went out on an earlier run
         elif o.status == "failed":
@@ -781,37 +1005,42 @@ def _fanout(action: Action, tools: Toolbox, it: InboundItem, check, autonomy_dec
 
 
 def execute(action: Action, tools: Toolbox, *, ctx: Ctx | None = None, item: InboundItem | None = None,
-            check: SelfCheckResult | None = None, autonomy_decided: bool = False, reason: str = "",
-            _sub: bool = False) -> ActionOutcome:
+            reason: str = "", ask: AskInfo | None = None, _sub: bool = False) -> ActionOutcome:
     """Run one Action. Never raises (a BaseException = process death is deliberately not caught: the outbox row
-    stays `running` and the next process resumes it). `check` = a self-check the caller already ran.
-    `autonomy_decided` = the caller's own gate (decide/gate or an owner approval) already settled acts_alone."""
+    stays `running` and the next process resumes it). Autonomy comes only from ctx.verdict (re-tested against live
+    acts_alone) or ctx.approval_id (verified against the stored approval); the self-check is always computed here.
+    A side effect without authority is queued AS an approval (outcome.approval_id), shown to the owner."""
     pol, kind = POLICY[action.kind], action.kind
     it = ctx.item if ctx is not None else item or InboundItem(
         id=action.input_id or f"{action.origin}:{kind}", source="tool_output", subject=kind,
         received_at=tools.clock.now())
-    hx = _H(action, tools, ctx or Ctx(it, tools, origin=action.origin), ctx is None, reason, check)
+    hx = _H(action, tools, ctx or Ctx(it, tools, origin=action.origin), ctx is None, reason)
 
     def finish(o: ActionOutcome, key: str = "", replayed: bool = False) -> ActionOutcome:
         a = action.args
         args = (f"origin={action.origin} purpose={a.purpose} chars={len(a.text)}" if kind == "owner_notify" else
                 f"origin={action.origin} " + a.model_dump_json(exclude={"body", "text", "row"} if kind != "sheets_row" else set()))
+        why = "; ".join(o.reasons) or "ok"
+        if o.status == "queued" and o.approval_id:
+            why += f"; approval {o.approval_id}"
         audit(tools, it, f"execute:{kind}:{'replayed' if replayed else o.status}", "execute", args,
-              "; ".join(o.reasons) or "ok", ctx.flags if ctx else ())
+              why, ctx.flags if ctx else ())
         return o.model_copy(update={"key": key, "replayed": replayed}) if key else o
 
     def run_bypassed() -> ActionOutcome:
         try:
-            return finish(_body(hx, None, check, autonomy_decided))
+            return finish(_body(hx, None))
         except ActionBlocked as b:
-            return finish(ActionOutcome(status="refused", reasons=[b.reason], check=check, result={"exc": b}))
+            return finish(ActionOutcome(status="refused", reasons=[b.reason], result={"exc": b}))
         except Exception as e:
-            return finish(ActionOutcome(status="failed", reasons=[type(e).__name__], check=check, result={"exc": e}))
+            return finish(ActionOutcome(status="failed", reasons=[type(e).__name__], result={"exc": e}))
 
     if action.origin not in pol.origins:
         return finish(ActionOutcome(status="refused", reasons=[f"origin {action.origin} not allowed for {kind}"]))
+    if (code := _proof_refusal(action, hx.ctx, tools)) is not None:  # no alert, no claim, no tool call (the entry audited)
+        return finish(ActionOutcome(status="refused", reasons=[f"owner proof missing/invalid ({code})"]))
     if kind == "email_customers_batch" and not _sub:  # _sub: one recipient of a fan-out, a normal keyed action
-        return finish(_fanout(action, tools, it, check, autonomy_decided, reason))
+        return finish(_fanout(action, tools, it, reason))
     if (not pol.outbox or (kind == "sheets_row" and action.args.op == "update_cell")
             or (kind in ("owner_notify", "docs_append") and not action.input_id)):
         return run_bypassed()  # naturally idempotent, or cannot be keyed: audit row only
@@ -822,8 +1051,9 @@ def execute(action: Action, tools: Toolbox, *, ctx: Ctx | None = None, item: Inb
         old = tools.store.outbox_get(key)
     except Exception:
         old = None
-    if old is not None and old.result.get("stuck"):  # terminal: no claim, no tool call, no new alert, no new LLM call
-        return finish(_rebuild(tools, old.result).model_copy(update={"status": "failed", "reasons": ["stuck"]}), key)
+    if old is not None and (old.result.get("stuck") or old.result.get("resume_refused")):  # terminal: no claim, tool call, alert or LLM call
+        o = _rebuild(tools, old.result)
+        return finish(o.model_copy(update={"status": "failed", "reasons": ["stuck"] if old.result.get("stuck") else o.reasons}), key)
     try:
         row, ok = tools.store.outbox_claim(OutboxEntry(key=key, kind=kind, origin=action.origin, input_id=action.input_id,
                                                        action_json=new_json, created_at=now, updated_at=now), _RUNNER)
@@ -848,13 +1078,15 @@ def execute(action: Action, tools: Toolbox, *, ctx: Ctx | None = None, item: Inb
             f"{s.name}:{s.state}" for s in row.steps), "interrupted run taken over", hx.ctx.flags)
     stuck = ""
     try:
-        o = _body(hx, row, check, autonomy_decided)
+        o = _body(hx, row)
+        if o.status == "queued":
+            o = _queue(hx, row, ask, o)
     except _Stuck as s:
         stuck, o = s.step, ActionOutcome(status="failed", reasons=[f"interrupted at {s.step}; not repeated"])
     except ActionBlocked as b:  # a tool guard: pause, rate limit, no disclosure, service off
-        o = ActionOutcome(status="refused", reasons=[b.reason], check=check, result={"exc": b})
+        o = ActionOutcome(status="refused", reasons=[b.reason], result={"exc": b})
     except Exception as e:
-        o = ActionOutcome(status="failed", reasons=[type(e).__name__], check=check, result={"exc": e})
+        o = ActionOutcome(status="failed", reasons=[type(e).__name__], result={"exc": e})
     row.status = {"done": "done", "queued": "queued"}.get(o.status, "failed")
     row.result = _dump(o) | ({"stuck": stuck} if stuck else {})
     if o.status == "refused" and "act" in o.result and o.reasons[:1] in (["paused"], ["rate_limited"]):
@@ -873,30 +1105,30 @@ def execute(action: Action, tools: Toolbox, *, ctx: Ctx | None = None, item: Inb
     return finish(o, key)
 
 
-# the row exists only because the self-check already passed before the first run; the stored Action lacks line_items
-_PASSED = SelfCheckResult(right_customer=True, price_matches_list=True, slot_free=True, tone_polite=True,
-                          ai_disclosure_present=True, no_secrets_or_forbidden_recipients=True)
+def unfinished_rows(tools: Toolbox, input_id: str) -> list[OutboxEntry]:
+    """Outbox rows of one input that a resume would run: not done, not stuck, running or with a finished step."""
+    try:
+        rows = [e for e in tools.store.outbox_for_input(input_id)
+                if e.status != "done" and e.action_json and not e.result.get("stuck") and not e.result.get("resume_refused")
+                and (e.status == "running" or any(s.state == "done" for s in e.steps))]  # no done step: decide afresh
+    except Exception:
+        return []
+    return sorted(rows, key=lambda e: e.created_at)
 
 
 def resume_unfinished(tools: Toolbox, input_id: str, ctx: Ctx) -> tuple[list[OutboxEntry], list[ActionOutcome]] | None:
-    """Resume, don't re-decide: run the stored Action of every unfinished (not done, not stuck) outbox row of this
-    input; the first step not done runs next, a running external step goes to the stuck logic. None = nothing to resume."""
-    try:
-        # only the statuses that can be unfinished, not the whole table (no per-input store query exists yet)
-        rows = [e for st in ("running", "pending", "failed", "queued") for e in tools.store.outbox_list(st, 1000)
-                if e.input_id == input_id and e.action_json and not e.result.get("stuck")
-                and (e.status == "running" or any(s.state == "done" for s in e.steps))]  # no done step: decide afresh
-    except Exception:
-        return None
-    rows.sort(key=lambda e: e.created_at)
+    """Resume, do not re-decide: run the stored Action of every unfinished (not done, not stuck) outbox row of this
+    input; the first step not done runs next, a running external step goes to the stuck logic. The row skips only the
+    autonomy test; execute() recomputes every check from the stored fields. None = nothing to resume."""
+    rows = unfinished_rows(tools, input_id)
     if not rows:
         return None
-    return rows, [execute(Action.model_validate_json(r.action_json), tools, ctx=ctx, check=_PASSED, autonomy_decided=True)
-                  for r in rows]
+    return rows, [execute(Action.model_validate_json(r.action_json), tools, ctx=ctx) for r in rows]
 
 
 _EXTERNAL = frozenset({"send_reply", "send", "append_row", "owner_notify", "docs_append", "create_event",
                        "send_confirmation"})  # steps that touch the outside world: never repeated when left running
+_VISIBLE = _EXTERNAL | {"cancel_event", "move_event"}  # also re-runnable (idempotent), but the owner must hear of them
 
 
 def sweep_orphans(tools: Toolbox) -> int:
@@ -904,6 +1136,8 @@ def sweep_orphans(tools: Toolbox) -> int:
     one audit row, ONE owner alert, never repeated. Otherwise the row stays resumable (poll re-runs the input).
     Idempotent: a stuck row is `failed`, so a second sweep skips it. Returns the number of rows marked stuck."""
     n = 0
+    _reopen_claimed(tools)
+    _alert_stranded_drafts(tools)
     try:
         rows = tools.store.outbox_list("running", 1000)
     except Exception:
@@ -917,7 +1151,7 @@ def sweep_orphans(tools: Toolbox) -> int:
             continue
         if not step:  # tell the owner once, leave it resumable (an email the owner has read is never polled again)
             if (not row.result.get("alerted")
-                    and any(s.state == "done" and s.name in _EXTERNAL for s in row.steps)):
+                    and any(s.state == "done" and s.name in _VISIBLE for s in row.steps)):
                 row.result = {**row.result, "alerted": True}
                 try:
                     tools.store.outbox_save(row)
@@ -939,13 +1173,17 @@ def sweep_orphans(tools: Toolbox) -> int:
                         msg = (f"I was interrupted after the customer email for {OT.esc(who, 120)} was already sent "
                                f"({row.kind}). Do not reply to the customer again. Only record-keeping is left; "
                                "I will finish it automatically if I can resume.")
+                    elif done & {"cancel_event", "move_event"}:
+                        msg = (f"I was interrupted after the calendar was changed for {OT.esc(who, 120)} ({row.kind}), "
+                               "but they have not been emailed. I will finish on the next poll if the email is still "
+                               "unread, otherwise tell them yourself.")
                     elif "create_event" in done:
                         msg = (f"I was interrupted while booking ({row.kind}) for {OT.esc(who, 120)}. A calendar event exists. "
                                "I will send the confirmation automatically if I can resume; if this email is already read, "
                                "check the monitor page or Calendar before replying.")
                     else:
                         msg = (f"I was interrupted on {row.kind} for {OT.esc(who, 120)}: "
-                               f"{', '.join(sorted(done & _EXTERNAL))} already happened, the rest did not. "
+                               f"{', '.join(sorted(done & _VISIBLE))} already happened, the rest did not. "
                                "Check the monitor page before acting; I will finish if I can resume.")
                 execute(Action(kind="owner_notify", origin=row.origin if row.origin in POLICY["owner_notify"].origins
                                else "scheduler", args=OwnerNotifyArgs(purpose="alert", text=OT.alert(
@@ -968,3 +1206,57 @@ def sweep_orphans(tools: Toolbox) -> int:
                            "happened. Please check Calendar or Sent mail."))),
                 tools, item=it, reason="stuck outbox step")
     return n
+
+
+def ran(tools: Toolbox, input_id: str) -> bool:
+    """True when this input already did something (a done row, or a row with a step): its approval must not be reopened."""
+    return any(e.status in ("done", "running") or e.steps for e in tools.store.outbox_for_input(input_id))
+
+
+def _alert_stranded_drafts(tools: Toolbox) -> None:
+    """A config draft approved but never applied (crash between claim and apply): tell the owner ONCE (kv guard).
+    Never reopens or applies anything; resume-on-tap ('N 1') does that."""
+    try:
+        applied = {v.approval_id for v in tools.store.list_config_versions() if v.approval_id is not None}
+        rows = tools.store.list_approvals("approved")  # "edited" = replaced by a newer draft, never applied
+    except Exception:
+        return
+    now = tools.clock.now()
+    for ap in rows:
+        try:
+            key = f"draft_stranded_alerted:{ap.id}"
+            if (ap.kind != "config_draft" or ap.id in applied or ap.decided_at is None
+                    or now - ap.decided_at < OUTBOX_LEASE or tools.store.kv_get(key)):
+                continue
+            # owner alerts still reach the owner while paused; raises on send failure -> key stays unset, next sweep
+            # retries; "queued" (24h window) returns normally
+            notify_owner(tools, f"Config draft #{ap.id} was approved but not applied (interrupted). "
+                                f"Reply '{ap.id} 1' to finish applying it.",
+                         origin="scheduler", purpose="alert", reason="stranded config draft")
+            tools.store.kv_set(key, "1")
+        except Exception:
+            continue
+
+
+def _reopen_claimed(tools: Toolbox) -> None:
+    """exec-p3 2.2 step 9: an approval claimed (approved/edited) whose run never reached an outbox row (the process died
+    in between) goes back to pending after the lease, so the owner's next tap runs it once."""
+    now = tools.clock.now()
+    for dec in ("approved", "edited"):
+        try:
+            rows = tools.store.list_approvals(dec)
+        except Exception:
+            return
+        for ap in rows:
+            try:
+                if (ap.kind != "action" or not ap.action_json or ap.decided_at is None
+                        or ap.executed_hash or now - ap.decided_at < OUTBOX_LEASE or ran(tools, f"approval:{ap.id}")):
+                    continue
+                if dec == "approved" and ApprovedAction.model_validate_json(ap.action_json).args is None:
+                    continue  # "mark handled": nothing was meant to run
+                if tools.store.reopen_approval(ap.id, dec):
+                    audit(tools, InboundItem(id=ap.input_id or f"approval:{ap.id}", source="tool_output",
+                                             subject="approval", received_at=now),
+                          f"approval_reopened:{ap.id}", "", f"was {dec}, no run recorded", "claim without a run; reopened", ())
+            except Exception:
+                continue

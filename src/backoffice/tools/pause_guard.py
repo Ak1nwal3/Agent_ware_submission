@@ -120,9 +120,9 @@ class GuardedCalendar(_Paused):
         self._i = inner
         self._created.clear()
 
-    def is_free(self, start, end):
+    def is_free(self, start, end, ignore_event_id=None):
         self._svc()
-        return self._i.is_free(start, end)
+        return self._i.is_free(start, end, ignore_event_id)
 
     def find_free_slots(self, day, minutes, limit=3):
         self._svc()

@@ -9,6 +9,7 @@ from email.utils import parseaddr
 from typing import get_args
 
 from ..contracts.tools import Attachment, MailLabel, MailMessage
+from .mail_auth import parse_auth
 
 QUERY = "is:unread in:inbox -label:backoffice/done"
 _ALLOWED = set(get_args(MailLabel))
@@ -24,9 +25,8 @@ def _decode(payload: bytes, charset: str | None) -> str:
 class GmailClient:
     def __init__(self, service=None):
         if service is None:
-            from googleapiclient.discovery import build
-            from .google_auth import BASE_SCOPES, get_credentials
-            service = build("gmail", "v1", credentials=get_credentials(BASE_SCOPES), cache_discovery=False)
+            from .google_auth import BASE_SCOPES, build_service, get_credentials
+            service = build_service("gmail", "v1", get_credentials(BASE_SCOPES))
         self._users = service.users()
         self._labels: dict[str, str] = {}
         self._me: str | None = None
@@ -46,7 +46,7 @@ class GmailClient:
         for ref in res.get("messages", []):
             raw = self._users.messages().get(userId="me", id=ref["id"], format="raw").execute()
             m = self._parse(ref["id"], raw)
-            if m.sender.lower() != self._my_address():  # skip our own mail (loop guard)
+            if not m.from_me:  # skip genuine own mail (loop guard); a forged own-address mail goes through (D5)
                 out.append(m)
         return out
 
@@ -56,7 +56,6 @@ class GmailClient:
         for ref in t.get("messages", [])[-limit:]:  # API returns oldest first
             raw = self._users.messages().get(userId="me", id=ref["id"], format="raw").execute()
             m = self._parse(ref["id"], raw)
-            m.from_me = m.sender.lower() == self._my_address()
             out.append(m)
         return out
 
@@ -76,8 +75,13 @@ class GmailClient:
             elif ctype == "text/html":
                 html += _decode(data, part.get_content_charset())
         ts = int(raw.get("internalDate", 0)) / 1000
+        sender = parseaddr(str(msg.get("From", "")))[1]
+        auth, detail = parse_auth(msg, sender)
+        from_me = sender.lower() == self._my_address() and ("SENT" in raw.get("labelIds", []) or auth == "pass")
         return MailMessage(
-            id=mid, thread_id=raw.get("threadId", mid), sender=parseaddr(msg.get("From", ""))[1],
+            auth=auth, auth_detail=detail, from_me=from_me,
+            reply_to=parseaddr(str(msg.get("Reply-To", "")))[1].lower(),
+            id=mid, thread_id=raw.get("threadId", mid), sender=sender,
             to=[a for _, a in (parseaddr(x) for x in msg.get("To", "").split(",")) if a],
             subject=str(msg.get("Subject", "")), body_text=text, body_html=html, attachments=atts,
             received_at=datetime.fromtimestamp(ts, tz=timezone.utc))

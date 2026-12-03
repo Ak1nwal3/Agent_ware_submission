@@ -7,18 +7,23 @@ import re
 import threading
 from datetime import datetime, timedelta
 
+from backoffice.contracts.actions import Action, BlocklistChangeArgs
+from backoffice.contracts.config import BusinessConfig
+from backoffice.contracts.gates import blocked_by, normalise_entry
 from backoffice.contracts.pipeline import InboundItem, Toolbox
 from backoffice.contracts.tools import OwnerInbound
 
 from . import executor as X, owner_buttons as OB, owner_focus, owner_intent, owner_mail, owner_text as OT
-from . import proactive
-from .approvals import execute_approval, reject_approval
+from . import proactive, proof as P
+from .approvals import ALREADY, CLOSED, execute_approval, reject_approval, sender_of, unfinished
 from .blocked import OWNER_TASK_STALE_TEXT, STALE_TEXT
 from .audit import audit
 from .scheduling import local
 
 _APPROVAL = re.compile(r"^\s*#?(\d+)\s+([123])\b\s*(.*)$", re.S)
 _SWITCH = re.compile(r"^\s*(pause|resume)\s*[.!]?\s*$", re.I)
+_BLOCKLIST = re.compile(r"^\s*(block|unblock)\s+(\S+?)\s*[.,!?]*\s*$", re.I)
+_BLOCKLIST_VIEW = re.compile(r"^\s*(blocklist|block\s*list)\s*[.,!?]*\s*$", re.I)
 _GREET = re.compile(r"^[\W_]*(hi|hello|hey|good\s+(morning|afternoon|evening))[\W_]*$", re.I)
 _COMMANDS = re.compile(r"^[\W_]*(commands?|help|menu|\?)[\W_]*$", re.I)
 _PENDING = re.compile(r"^[\W_]*(pending|tasks?|next|ongoing)[\W_]*$", re.I)
@@ -34,16 +39,61 @@ _LOCK = threading.Lock()  # one owner command at a time: parallel webhooks must 
 
 
 def handle_owner_message(msg: OwnerInbound, tools: Toolbox) -> None:
+    with _LOCK:  # accept under the lock: the proof's TTL runs from accept, so queueing behind a long command does not use it up
+        _handle_locked(msg, tools)
+
+
+def _handle_locked(msg: OwnerInbound, tools: Toolbox) -> None:
+    try:
+        p = P.accept(tools, msg.proof)
+        if p.channel != "web" and p.subject != msg.from_number:  # the proof is bound to the message it came with
+            raise P.ProofError("owner_proof_subject")
+    except P.ProofError as e:  # forged or replayed: no reply, no dedupe claim
+        audit(tools, InboundItem(id=f"owner:{msg.message_id or 'unknown'}", source="whatsapp", sender=msg.from_number,
+                                 subject="owner command refused", received_at=tools.clock.now()),
+              "owner_proof_refused", "", e.code, "no valid owner proof; nothing ran", ["non_owner_command"])
+        if e.code == "owner_proof_expired":  # a genuine owner command that waited too long: say so, never silence
+            _say(tools, OT.command_failed())
+        return
+    with P.scope(p):
+        _handle_proved(msg, tools)
+
+
+def _handle_proved(msg: OwnerInbound, tools: Toolbox) -> None:
     if not X.claim_message(tools, msg.message_id):  # a Twilio/Telegram/web retry of a message already handled
         return
     ok = True
     try:
-        with _LOCK:
-            _handle(msg, tools)
+        _handle(msg, tools)
     except Exception:
         ok = False
         _say(tools, OT.command_failed())
     X.finish_message(tools, msg.message_id, ok)
+
+
+def _blocklist(tools: Toolbox, item: InboundItem, verb: str, raw: str, log) -> None:
+    entry = normalise_entry(raw)
+    if not entry:
+        _say(tools, OT.blocked_bad())
+        return
+    op = "add" if verb == "block" else "remove"
+    if blocked_by(entry if not entry.startswith("@") else "x" + entry, BusinessConfig.model_construct(blocklist=[])) == "no-reply address":
+        _say(tools, OT.blocked_builtin())
+        return
+    o = X.execute(Action(kind="blocklist_change", origin="owner", provenance="owner:blocklist", input_id=item.id,
+                         args=BlocklistChangeArgs(op=op, entry=entry)), tools, item=item, reason="owner blocklist command")
+    if o.status == "done":
+        if o.result.get("changed"):
+            log("owner_blocklist", f"{op} {entry}", "owner command")
+            _say(tools, OT.blocked_added(entry) if op == "add" else OT.blocked_removed(entry))
+        else:
+            _say(tools, OT.blocked_already(entry) if op == "add" else OT.blocked_not_listed(entry))
+    elif o.reasons[:1] == ["own address"]:
+        _say(tools, OT.blocked_own(entry))
+    elif o.reasons[:1] == ["limit"]:
+        _say(tools, OT.blocked_limit())
+    else:
+        _say(tools, OT.command_failed())
 
 
 def _say(tools: Toolbox, text: str, buttons=None) -> None:
@@ -134,6 +184,16 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
         X.unwrap(X.pause(tools, on, "owner", item))
         log("owner_pause" if on else "owner_resume", f"paused={on}", "owner command")
         _say(tools, OT.paused() if on else OT.resumed())
+        return
+
+    if not msg.media and _BLOCKLIST_VIEW.match(text):  # before the add/remove grammar: "block list" is not an address
+        log("owner_blocklist", "list shown", "owner command")
+        from backoffice.onboarding.apply import current_config  # lazy: onboarding imports core
+        _say(tools, OT.blocklist_view(current_config(tools).blocklist))
+        return
+    bl = None if msg.media else _BLOCKLIST.match(text)
+    if bl:  # fixed grammar, no LLM: only the owner's own words reach blocklist_change (rule 3)
+        _blocklist(tools, item, bl.group(1).lower(), bl.group(2), log)
         return
 
     if not msg.media:  # read-only replies, no LLM, no draft; routed before onboarding
@@ -236,6 +296,7 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
         apply(aid, choice, extra)
         ap = st.get_approval(aid)
         if (was_focus and owner_focus.focus_id(st) == aid and ap is not None and ap.decision != "pending"
+                and not (ap.kind == "owner_task" and ap.decision == "approved" and not ap.executed_hash)  # partial batch stays focused
                 and not (choice == "2" and kind == "config_draft")):  # a draft edit is answered by onboarding
             advance(aid)
 
@@ -253,7 +314,19 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
             else:
                 run(onboarding.handle_approval_reply(aid, choice, msg, tools))
             return
-        if ap.decision != "pending":
+        if ap.kind == "owner_task" and ap.decision == "approved" and not ap.executed_hash and choice == "3":
+            stopped = owner_mail.stop_batch(tools, aid)
+            if stopped is None:  # a send holds the lock (hung): change nothing
+                log("owner_stop_busy", f"approval {aid} not stopped", "a send is still in progress")
+                _say(tools, OT.stop_busy(aid))
+            elif stopped:  # partly sent batch: "no" closes it, nothing is sent
+                log(f"owner_task_stopped:{aid}", f"approval {aid} stopped", "owner said no to the rest")
+                _say(tools, OT.stopped())
+            else:
+                _say(tools, OT.already(aid, getattr(st.get_approval(aid), "decision", "decided")))
+            return
+        if ap.decision != "pending" and not (ap.decision in ("approved", "edited") and choice != "3"
+                and (unfinished(tools, aid) or (ap.kind == "owner_task" and not ap.executed_hash))):  # partial batch: retry
             log("owner_stale_id", f"id {aid} is {ap.decision}", "already decided")
             _say(tools, OT.already(aid, ap.decision))
             return
@@ -261,19 +334,28 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
             if choice == "2":
                 _say(tools, OT.plan_edit())
             elif choice == "3":
-                st.decide_approval(aid, "rejected", now)
+                if not st.decide_approval_if_pending(aid, "rejected", now):  # one decision wins
+                    _say(tools, OT.already(aid, getattr(st.get_approval(aid), "decision", "decided")))
+                    return
                 log("owner_rejected", f"approval {aid} rejected", "nothing sent to customers")
                 _say(tools, OT.rejected(aid))
             else:
                 r = owner_mail.execute(ap, tools)
-                log(f"owner_approve:{r.outcome}", f"approval {aid}: {r.detail[:200]}", "owner decision")
+                log(f"owner_approve:{r.outcome}", f"approval {aid}: {r.detail if r.outcome == 'acted' else r.detail[:200]}", "owner decision")
                 if r.outcome == "acted":  # detail = "sent|failed|remaining|stop reason"
-                    sent, failed, rest, why = r.detail.split("|", 3)
-                    _say(tools, OT.plan_result(int(sent), int(failed), int(rest), why))
+                    sent, failed, rest, why, bad, skip = (r.detail.split("|", 5) + [""])[:6]
+                    _say(tools, OT.plan_result(int(sent), int(failed), int(rest), why, [a for a in bad.split(",") if a],
+                                               [a for a in skip.split(",") if a]))
                     if r.approval_id:  # recipients not reached yet: new focused task, "continue" sends them
                         owner_mail.show_preview(tools, st.get_approval(r.approval_id))
+                elif r.outcome == "asked_owner":  # prices changed / refreshed: the new preview was already shown
+                    pass
+                elif r.detail == ALREADY:
+                    _say(tools, OT.already(aid, getattr(st.get_approval(aid), "decision", "decided")))
                 elif r.detail == OWNER_TASK_STALE_TEXT:  # old account: only reject works
                     _say(tools, OT.stale_refused(aid, r.detail))
+                elif r.detail.endswith(CLOSED):  # closed approvals are never "still pending"
+                    _say(tools, OT.closed(aid, r.detail))
                 else:
                     _say(tools, OT.plan_result(0, 0, 0, r.detail))
             return
@@ -283,18 +365,19 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
             return
 
         if choice == "3":
+            r = reject_approval(ap, tools)
+            if r.detail == ALREADY:  # approve or reject: exactly one wins
+                _say(tools, OT.already(aid, getattr(st.get_approval(aid), "decision", "decided")))
+                return
+            if r.detail == "not recorded":  # never tell the owner "rejected" when it is still pending
+                log("owner_rejected:failed", f"approval {aid}", "rejection not saved")
+                _say(tools, OT.not_done(aid, "I could not save the rejection."))
+                return
             note = ""
-            if ap.payload.get("picked_slot"):
-                r = reject_approval(ap, tools)
-                if r.detail == "not recorded":  # never tell the owner "rejected" when it is still pending
-                    log("owner_rejected:failed", f"approval {aid}", "rejection not saved")
-                    _say(tools, OT.not_done(aid, "I could not save the rejection."))
-                    return
+            if r.detail != "rejected":  # a picked slot: one fixed polite email
                 note = ("They were told that time is not available and asked for another time." if r.outcome == "acted"
                         else "Nothing was sent to the customer. " + OT.esc(STALE_TEXT, 160) if r.detail == STALE_TEXT
                         else f"I could not email them ({OT.esc(r.detail, 80)}). Please reply to them yourself.")
-            else:
-                st.decide_approval(aid, "rejected", now)
             log("owner_rejected", f"approval {aid} rejected", note or "nothing sent to the customer")
             _say(tools, OT.rejected(aid, note))
             return
@@ -309,16 +392,20 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
             return
         r = execute_approval(ap, tools, extra if choice == "2" else None)
         log(f"owner_{'approve' if choice == '1' else 'edit'}:{r.outcome}", f"approval {aid}: {r.detail}", "owner decision")
-        if r.outcome == "acted":
+        sender = sender_of(ap)
+        if r.outcome == "acted":  # the executor / approvals module recorded the decision, once
             resumed = r.detail.startswith("Resumed")  # a resume overrode the edit: say so, not "reply sent"
-            st.decide_approval(aid, "edited" if choice == "2" and not resumed else "approved", now)
-            _say(tools, OT.edited(aid, ap.payload.get("sender", "")) if choice == "2" and not resumed
-                 else OT.approved(aid, r.detail))
+            _say(tools, OT.edited(aid, sender) if choice == "2" and not resumed else OT.approved(aid, r.detail))
         elif r.outcome == "clarified":  # slot taken meanwhile: customer got new times, this approval is closed
-            st.decide_approval(aid, "approved", now)
-            _say(tools, OT.reoffered(aid, ap.payload.get("sender", ""), "offered them new times" in r.detail))
+            _say(tools, OT.reoffered(aid, sender, "offered them new times" in r.detail))
+        elif r.outcome == "asked_owner":  # price changed / refreshed: the fresh card was already sent
+            pass
+        elif r.detail == ALREADY:
+            _say(tools, OT.already(aid, getattr(st.get_approval(aid), "decision", "decided")))
         elif r.detail == STALE_TEXT:  # old mailbox: edit and approve both refuse, only reject works
             _say(tools, OT.stale_refused(aid, r.detail))
+        elif r.detail.endswith(CLOSED):  # the approval was closed: never say "still pending"
+            _say(tools, OT.closed(aid, r.detail))
         else:  # paused/failed: the approval stays pending, nothing is lost
             _say(tools, OT.not_done(aid, r.detail))
 

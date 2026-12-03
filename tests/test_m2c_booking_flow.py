@@ -8,7 +8,7 @@ from fakes import NOW, TZ, booking_item, booking_script, make_toolbox, make_twil
 from backoffice.contracts.db import Thread
 from backoffice.contracts.llm_steps import Extraction, LineItem
 from backoffice.contracts.tools import MailMessage, OwnerInbound
-from backoffice.core.owner_commands import handle_owner_message
+from fakes import owner_cmd as handle_owner_message
 from backoffice.core.pipeline import process_input
 from backoffice.core.scheduling import local
 from backoffice.store.sqlite import SqliteStore
@@ -396,7 +396,7 @@ def test_nit4_reject_not_recorded_is_not_done():
 
     def boom(*a, **k):
         raise RuntimeError("db down")
-    tb.store.decide_approval = boom
+    tb.store.decide_approval_if_pending = boom
     reply = say(tb, f"{r2.approval_id} 3")
     assert "not done" in reply.lower() and "rejected" not in reply.lower()
     assert tb.store.get_approval(r2.approval_id).decision == "pending" and len(tb.mail.sent) == 1

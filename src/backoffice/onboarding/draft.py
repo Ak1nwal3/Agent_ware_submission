@@ -6,8 +6,11 @@ text can reach the owner (a defensive prefix check drops anything else).
 """
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import datetime
 
+from backoffice.contracts.actions import bind
 from backoffice.contracts.config import (
     CONFIDENCE_THRESHOLD, BusinessConfig, ConfigDraft, FieldChange, unresolved,
 )
@@ -170,7 +173,14 @@ def draft_number(approval: Approval) -> int:
 
 
 def draft_from(approval: Approval) -> ConfigDraft:
-    data = (approval.payload or {}).get("draft") or {}
+    """The draft the owner confirmed. A bound row (action_hash set) is read ONLY from its verified action_json; a
+    tampered row raises. shortcut: a pre-exec-p3 row has no hash, so it still reads payload (owner-written, never email)."""
+    if approval.action_hash:
+        if hashlib.sha256(approval.action_json.encode()).hexdigest() != approval.action_hash:
+            raise ValueError("approval tampered")
+        data = json.loads(approval.action_json)
+    else:
+        data = (approval.payload or {}).get("draft") or {}
     draft = ConfigDraft.model_validate(data)
     draft.id = approval.id
     return draft
@@ -178,10 +188,11 @@ def draft_from(approval: Approval) -> ConfigDraft:
 
 def build_approval(draft: ConfigDraft, cfg: BusinessConfig, source: str, input_id: str,
                    created_at: datetime, rounds: int = 0) -> Approval:
+    action_json, action_hash = bind(draft.model_copy(update={"id": None}))  # exec-p3: the exact draft the owner sees
     return Approval(kind="config_draft", action_proposed=redact_secrets(render_summary(draft, cfg, None)),
                     reason=f"owner config update via {source}", input_id=input_id,
                     payload={"draft": draft.model_dump(mode="json"), "rounds": int(rounds)},
-                    created_at=created_at)
+                    created_at=created_at, action_json=action_json, action_hash=action_hash)
 
 
 def pending_draft(store) -> Approval | None:

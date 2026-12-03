@@ -148,7 +148,7 @@ class Cal:
     def __init__(self, free=True):
         self.free = free
 
-    def is_free(self, s, e):
+    def is_free(self, s, e, ignore_event_id=None):
         return self.free
 
 
@@ -326,12 +326,12 @@ def test_self_check_c17_inner_spacing(cfg):
     assert sc(cfg, line_items=[("Hair  Coloring", 20000)]).price_matches_list is False
 
 
-def test_setup_fields_is_the_nine_name_tuple_and_disjoint_from_protected_paths():
+def test_setup_fields_is_the_ten_name_tuple_and_disjoint_from_protected_paths():
     """m6-onboarding-live contract change 1: SETUP_FIELDS lives in contracts/config.py."""
     from backoffice.contracts.config import PROTECTED_PATHS, SETUP_FIELDS
     assert SETUP_FIELDS == ("services", "hours", "buffer_minutes", "appointment_minutes", "follow_ups", "business_name",
-                            "contact", "signature", "reminder_hours_before")
-    assert len(SETUP_FIELDS) == 9 and set(SETUP_FIELDS) <= set(BusinessConfig.model_fields)
+                            "contact", "signature", "reminder_hours_before", "blocklist")
+    assert len(SETUP_FIELDS) == 10 and set(SETUP_FIELDS) <= set(BusinessConfig.model_fields)
     assert not set(SETUP_FIELDS) & PROTECTED_PATHS and not {"timezone", "currency"} & set(SETUP_FIELDS)
     from backoffice.onboarding.apply import SETUP_FIELDS as via_apply  # still importable from apply
     assert via_apply is SETUP_FIELDS

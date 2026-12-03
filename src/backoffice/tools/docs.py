@@ -31,10 +31,8 @@ def _reason(err) -> str:
 class GoogleDocsClient:
     def __init__(self, service=None):
         if service is None:
-            from googleapiclient.discovery import build
-            from .google_auth import BASE_SCOPES, DOCS_SCOPE, get_credentials
-            service = build("docs", "v1", credentials=get_credentials(BASE_SCOPES + [DOCS_SCOPE]),
-                            cache_discovery=False)
+            from .google_auth import BASE_SCOPES, DOCS_SCOPE, build_service, get_credentials
+            service = build_service("docs", "v1", get_credentials(BASE_SCOPES + [DOCS_SCOPE]))
         self._svc = service
 
     @staticmethod

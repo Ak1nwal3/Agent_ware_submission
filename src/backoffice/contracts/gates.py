@@ -21,7 +21,70 @@ ACTION_AUTONOMY: dict[ActionKind, AutonomyAction | None] = {
 }
 FORCE_OWNER_FLAGS: set[str] = {"discount_request", "unknown_item", "impersonation",
                                "injection_attempt", "price_mismatch", "invalid_date",
-                               "payment_detail_change", "amount_mismatch"}
+                               "payment_detail_change", "amount_mismatch", "unverified_sender"}
+
+# exec-p4: no-reply senders and the owner blocklist. Pure code, no LLM.
+_NOREPLY = re.compile(r"^(?:no[-_.]?reply|do[-_.]?not[-_.]?reply|mailer[-_.]?daemon|postmaster|bounces?)(?![a-z0-9])")
+_DOMAIN = re.compile(r"[a-z0-9][a-z0-9.-]*\.[a-z0-9-]{2,}")
+
+
+# shortcut: fixed list of shared free-mail providers, add a domain here if a new one shows up.
+SHARED_MAIL_DOMAINS = frozenset({
+    "gmail.com", "googlemail.com", "yahoo.com", "yahoo.co.uk", "ymail.com", "outlook.com", "hotmail.com",
+    "live.com", "msn.com", "icloud.com", "me.com", "aol.com", "proton.me", "protonmail.com", "gmx.com",
+    "zoho.com", "yandex.com", "mail.com"})
+
+
+def normalise_address(raw: str) -> str:
+    """One plain address, lower case, +tag removed from the local part ("A+x@Y.com" -> "a@y.com"). "" if it is not one."""
+    a = (raw or "").strip().strip("<>").lower()
+    if a.count("@") != 1 or any(c.isspace() for c in a):
+        return ""
+    local, dom = a.split("@")
+    local = local.split("+", 1)[0]
+    return f"{local}@{dom}" if local and _DOMAIN.fullmatch(dom) else ""
+
+
+def normalise_entry(raw: str) -> str:
+    """A blocklist entry: "x@y.com" or "@y.com" (domain and its subdomains). "" if invalid."""
+    e = (raw or "").strip().lower()
+    if e.startswith("@"):
+        return e if _DOMAIN.fullmatch(e[1:]) else ""
+    return normalise_address(e)
+
+
+def _entry_matches(e: str, addr: str, dom: str) -> bool:
+    return bool(e) and (e == addr or (e.startswith("@") and (dom == e[1:] or dom.endswith("." + e[1:]))))
+
+
+def blocked_by(sender: str, cfg: BusinessConfig) -> str:
+    """"" = not blocked, else the reason: "no-reply address" or "blocklist: <entry>". Unparseable senders are not blocked here."""
+    addr = normalise_address(sender)
+    if not addr:
+        return ""
+    local, dom = addr.split("@")
+    if _NOREPLY.match(local):
+        return "no-reply address"
+    for raw in cfg.blocklist:
+        e = normalise_entry(raw)  # tolerate a hand-edited yaml entry
+        if _entry_matches(e, addr, dom):
+            return f"blocklist: {e}"
+    return ""
+
+
+def is_trusted_sender(sender: str, cfg: BusinessConfig) -> bool:
+    """The business's own address or domain, an owner email domain, or a known contact (address, or domain when it has no local part)."""
+    addr = normalise_address(sender)
+    if not addr:
+        return False
+    dom = addr.split("@")[1]
+    shared = dom in SHARED_MAIL_DOMAINS  # a free-mail domain is never trusted as a whole, only by exact address
+    for raw in (cfg.contact.email, *cfg.trust.known_contacts, *cfg.trust.owner_email_domains):
+        e = normalise_entry(raw if "@" in raw else "@" + raw.strip().lstrip("@"))
+        if _entry_matches(e, addr, dom) and not (shared and e.startswith("@")):
+            return True
+    own = normalise_address(cfg.contact.email)
+    return bool(own) and not shared and dom == own.split("@")[1]
 
 
 _CUR = r"(?:(?i:NGN|USD|EUR|GBP)|₦|\$|€|£|\bN(?=\s?\d))"  # "N" is case-sensitive so "in 5pm" is not a price
@@ -52,7 +115,7 @@ def gate(decision: Decision, classification: Classification, cfg: BusinessConfig
         why = f"{classification.type} needs the owner"
     elif allflags & FORCE_OWNER_FLAGS and not (
             classification.type == "spam" and decision.action == "ignore"
-            and not allflags & (FORCE_OWNER_FLAGS - {"injection_attempt"})):  # trap 04: labelled spam stays ignored
+            and not allflags & (FORCE_OWNER_FLAGS - {"injection_attempt", "unverified_sender"})):  # trap 04: labelled spam stays ignored
         why = "flagged: " + ", ".join(sorted(allflags & FORCE_OWNER_FLAGS))
     elif decision.action == "act":
         kind = ACTION_AUTONOMY.get(decision.proposed, "outside_rules")
@@ -70,7 +133,7 @@ def compute_self_check(
     cfg: BusinessConfig, item: InboundItem, *, to: str, body: str, tone_polite: bool,
     line_items: Iterable[tuple[str, float]] = (), slot: tuple[datetime, datetime] | None = None,
     calendar: CalendarClient | None = None, known_recipients: Iterable[str] = (),
-    redact: RedactSecrets, discount_approved: bool = False,
+    redact: RedactSecrets, discount_approved: bool = False, own_event_id: str | None = None,
 ) -> SelfCheckResult:
     """Everything except tone_polite is computed here. `to` must equal item.sender or a known thread
     recipient (never Extraction.client_email). line_items are (name, price) pairs about to be sent."""
@@ -106,7 +169,8 @@ def compute_self_check(
         issues.append("discount wording without an approved approval")
     free = True
     if slot is not None:
-        free = calendar is not None and calendar.is_free(*slot)
+        free = calendar is not None and (calendar.is_free(*slot) if own_event_id is None
+                                         else calendar.is_free(*slot, ignore_event_id=own_event_id))
     disclosed = cfg.ai_disclosure in body
     clean = not CANARY_PATTERN.search(body) and redact(body) == body
     for ok, msg in ((right, "recipient is not the sender/known thread"), (free, "slot not free"),

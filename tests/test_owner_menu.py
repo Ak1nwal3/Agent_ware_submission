@@ -11,7 +11,7 @@ from backoffice.contracts.config import ConfigExtraction, ServiceDraft
 from backoffice.contracts.db import Approval
 from backoffice.contracts.llm_steps import OwnerIntent
 from backoffice.contracts.tools import MediaItem, OwnerInbound
-from backoffice.core.owner_commands import handle_owner_message as owner_cmd
+from fakes import owner_cmd as owner_cmd
 
 _ids = itertools.count(1)
 JPG = b"\xff\xd8\xff\xe0" + b"jpeg-bytes" * 8

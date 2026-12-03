@@ -5,7 +5,8 @@ from fakes import NOW, booking_script, mail_message, make_toolbox
 
 from backoffice.contracts.config import ConfigExtraction, ServiceDraft
 from backoffice.contracts.tools import OwnerInbound
-from backoffice.onboarding import handle_approval_reply, handle_owner_message, handle_undo
+from fakes import onboarding_entries
+handle_owner_message, handle_approval_reply, handle_undo = onboarding_entries()
 from backoffice.scheduler.poll import poll_once
 
 OWNER = "whatsapp:+2348000000000"

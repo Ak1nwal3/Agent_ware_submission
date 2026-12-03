@@ -119,6 +119,50 @@ class SqliteStore:
         a.decision, a.decided_at = decision, at
         self._update("approvals", a)
 
+    def _cas_approval(self, approval_id: int, want: str, to: str, at: datetime | None) -> bool:
+        with self._lock:  # one process-wide lock + BEGIN IMMEDIATE (also guards a second process)
+            self._db.commit()
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                r = self._db.execute("SELECT data FROM approvals WHERE id=?", (approval_id,)).fetchone()
+                a = Approval.model_validate_json(r[0]) if r else None
+                ok = a is not None and a.decision == want
+                if ok:
+                    a.decision, a.decided_at = to, at
+                    self._db.execute("UPDATE approvals SET data=? WHERE id=?", (a.model_dump_json(), approval_id))
+                self._db.commit()
+            except BaseException:
+                self._db.rollback()
+                raise
+        return ok
+
+    def decide_approval_if_pending(self, approval_id: int, decision: str, at: datetime) -> bool:
+        return self._cas_approval(approval_id, "pending", decision, at)
+
+    def reopen_approval(self, approval_id: int, from_decision: str) -> bool:
+        return self._cas_approval(approval_id, from_decision, "pending", None)
+
+    def set_executed_hash(self, approval_id: int, executed_hash: str) -> None:
+        with self._lock:
+            self._db.commit()
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                r = self._db.execute("SELECT data FROM approvals WHERE id=?", (approval_id,)).fetchone()
+                if r:
+                    a = Approval.model_validate_json(r[0])
+                    a.executed_hash = executed_hash
+                    self._db.execute("UPDATE approvals SET data=? WHERE id=?", (a.model_dump_json(), approval_id))
+                self._db.commit()
+            except BaseException:
+                self._db.rollback()
+                raise
+
+    def outbox_for_input(self, input_id: str) -> list[OutboxEntry]:
+        with self._lock:
+            rows = self._db.execute(f"SELECT {self._OB} FROM outbox WHERE input_id=? ORDER BY created_at, rowid",
+                                    (input_id,)).fetchall()
+        return [self._ob_row(r) for r in rows]
+
     # -- pause flag: read from the DB on every call, no cache
     def is_paused(self) -> bool:
         return self._kv_get("paused") == "1"

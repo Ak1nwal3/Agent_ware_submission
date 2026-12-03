@@ -7,7 +7,7 @@ import re
 from datetime import timedelta
 from typing import get_args
 
-from backoffice.contracts.gates import _DISCOUNT, gate
+from backoffice.contracts.gates import _DISCOUNT, gate, is_trusted_sender
 from backoffice.contracts.llm_steps import Classification, Decision, Extraction, Flag
 from backoffice.contracts.pipeline import InboundItem, Toolbox
 from backoffice.contracts.tools import ActionBlocked
@@ -45,7 +45,7 @@ def is_lookalike(sender: str, trusted: list[str]) -> bool:
 _REC = {"quote": "send_quote", "invoice": "log_document", "receipt": "log_document",
         "question": "answer_question", "reschedule": "reschedule", "cancel": "cancel_booking"}
 _BLOCK = {"unknown_item", "invalid_date", "price_mismatch", "impersonation", "discount_request",
-          "payment_detail_change", "amount_mismatch", "broken_data"}
+          "payment_detail_change", "amount_mismatch", "broken_data", "unverified_sender"}
 _CUR = {"₦": "NGN", "N": "NGN", "NAIRA": "NGN", "$": "USD", "€": "EUR", "£": "GBP"}
 
 
@@ -121,6 +121,9 @@ def decide(classification: Classification, extraction: Extraction, flags: list[s
     trusted = [*cfg.trust.owner_email_domains, *cfg.trust.known_contacts]
     if item.sender and "@" in item.sender and is_lookalike(item.sender, trusted):
         fl.append("impersonation")
+    # exec-p4 (a): a failed check, or an unproven From that claims to be us / a known contact, is never acted on alone
+    if item.source == "email" and (item.auth == "fail" or (item.auth != "pass" and is_trusted_sender(item.sender, cfg))):
+        fl.append("unverified_sender")
 
     def mk(action, proposed, reason, **kw) -> Decision:
         d = Decision(action=action, proposed=proposed, reason=reason, flags=list(dict.fromkeys(fl)), **kw)
@@ -160,7 +163,7 @@ def decide(classification: Classification, extraction: Extraction, flags: list[s
             fl.append("invalid_date")
         elif svc is not None and (day_only or not in_hours(cfg, s, s + timedelta(minutes=duration_min(cfg, svc)))):
             need_time = True
-    hard = {"unknown_item", "invalid_date", "price_mismatch", "impersonation"} & set(fl)
+    hard = {"unknown_item", "invalid_date", "price_mismatch", "impersonation", "unverified_sender"} & set(fl)
     if hard:
         return mk("ask_owner", "confirm_booking", "booking request needs the owner",
                   needs_owner_because="flagged: " + ", ".join(sorted(hard)))

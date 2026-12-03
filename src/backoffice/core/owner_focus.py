@@ -18,7 +18,8 @@ def _key(a):
 
 
 def pending_sorted(store) -> list:
-    return sorted(store.list_approvals("pending"), key=_key)
+    open_ = [a for a in store.list_approvals("approved") if a.kind == "owner_task" and not a.executed_hash]  # partial batch
+    return sorted(store.list_approvals("pending") + open_, key=_key)
 
 
 def _load(store, k, default):
@@ -72,7 +73,10 @@ def current(tools: Toolbox):
         ap = tools.store.get_approval(f["approval_id"])
     except Exception:
         return None
-    return ap if ap is not None and ap.decision == "pending" else None
+    # an owner_task claimed but not finished (partial batch) is still answerable: "continue" resends only the rest
+    open_ = ap is not None and (ap.decision == "pending" or (ap.kind == "owner_task" and ap.decision == "approved"
+                                                             and not ap.executed_hash))
+    return ap if open_ else None
 
 
 def show(tools: Toolbox, ap, text: str | None = None) -> None:

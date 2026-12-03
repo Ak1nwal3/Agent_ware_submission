@@ -14,6 +14,7 @@ from typing import Callable
 
 from backoffice.contracts.actions import Action, SendReplyArgs, SheetsRowArgs
 from backoffice.contracts.db import Booking, Client, Quote, Thread
+from backoffice.contracts.gates import blocked_by
 from backoffice.contracts.llm_steps import ActResult
 from backoffice.contracts.pipeline import InboundItem, Toolbox
 from backoffice.contracts.tools import ActionBlocked
@@ -132,6 +133,10 @@ def _deliver(tools: Toolbox, item: InboundItem, kind: str, to: str, subject: str
     if {"reminder": "reminder", "followup": "follow_up"}[kind] not in tools.config.autonomy.acts_alone:
         audit(tools, item, f"job_{kind}_skipped", "", "not in acts_alone", "owner rules: not allowed alone", ())
         return ActResult(outcome="ignored", detail="not in acts_alone")
+    if (why := blocked_by(to, tools.config)):  # exec-p4: nothing is sent to a blocked address from any path
+        audit(tools, item, "blocked_sender", "", f"domain {to.rsplit('@', 1)[-1][:80]}", f"{why}; {kind} not sent", ())
+        _safe(mark_blocked)
+        return ActResult(outcome="ignored", detail=f"blocked sender: {why}")
     try:  # rule 12: a pause stops the model call AND every mark, so Resume still sends exactly once
         paused = tools.store.is_paused()
     except Exception:  # a store hiccup must not crash: fall through to the normal (guarded) path
@@ -169,8 +174,9 @@ def _deliver(tools: Toolbox, item: InboundItem, kind: str, to: str, subject: str
     try:
         X.unwrap(X.execute(Action(kind="send_reply", origin="scheduler", provenance=f"job:{kind}", input_id=input_id,
                                   args=SendReplyArgs(reply_type={"reminder": "reminder", "followup": "follow_up"}[kind],
-                                                     to=to, subject=subject, body=body, thread_id=thread_id)),
-                           tools, ctx=ctx, check=check, reason=sent_reason))
+                                                     to=to, subject=subject, body=body, thread_id=thread_id,
+                                                     raise_on_error=True)),
+                           tools, ctx=ctx, reason=sent_reason))
     except ActionBlocked as b:
         if b.reason == "paused":
             audit(tools, item, "job_paused", "gmail.send", "paused", "global pause; nothing sent, retried after resume",
@@ -427,8 +433,9 @@ def _daily_facts(tools: Toolbox, since: datetime, now: datetime) -> dict:
     rows = _audit_facts(tools, since)
     new_inputs = len({r.input_id for r in rows if r.decision == "input_received"})
     failures = sum(1 for r in rows if _is_failure(r.decision))
+    blocked = len({r.input_id for r in rows if r.decision == "blocked_sender"})
     return {"new_inputs": new_inputs, "bookings": bookings, "quotes_sent": sent, "documents": documents,
-            "approvals": approvals, "failures": failures}
+            "approvals": approvals, "failures": failures, "blocked": blocked}
 
 
 def _weekly_facts(tools: Toolbox, since: datetime, now: datetime) -> dict:
@@ -510,7 +517,7 @@ def send_weekly_report(tools: Toolbox, since: datetime, now: datetime, tag: str 
            facts["quotes_won"], facts["documents"], facts["open_issues"]]
     try:
         X.unwrap(X.execute(Action(kind="sheets_row", origin="scheduler", input_id=item.id,
-                                  args=SheetsRowArgs(tab="report", row=row)), tools, item=item, autonomy_decided=True))
+                                  args=SheetsRowArgs(tab="report", row=row)), tools, item=item))
         audit(tools, item, "job_weekly_report", "sheets.append_row", "ok", "report row appended", ())
     except ActionBlocked as b:  # a Sheets failure never blocks the WhatsApp report
         audit(tools, item, "job_weekly_report", "sheets.append_row", f"blocked: {b.reason}",

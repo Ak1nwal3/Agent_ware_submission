@@ -10,9 +10,9 @@ from fakes import NOW, make_toolbox
 
 from backoffice.contracts.config import ConfigExtraction, HoursDraft, ServiceDraft
 from backoffice.contracts.tools import MediaItem, OwnerInbound
-from backoffice.onboarding import (
-    handle_approval_reply, handle_owner_message, handle_undo, pending_draft,
-)
+from backoffice.onboarding import pending_draft
+from fakes import onboarding_entries
+handle_owner_message, handle_approval_reply, handle_undo = onboarding_entries()
 
 OWNER = "whatsapp:+2348000000000"
 JPG = b"\xff\xd8\xff\xe0" + b"jpeg-bytes" * 8
@@ -103,7 +103,7 @@ def test_approve_applies_config_version_and_acks():
 def test_duplicate_webhook_builds_no_second_draft_or_reply():
     # exec-p2: the replay guard is the router's message claim, so the replay goes through owner_commands
     from backoffice.contracts.llm_steps import OwnerIntent
-    from backoffice.core.owner_commands import handle_owner_message as route
+    from fakes import owner_cmd as route
     tb = make_toolbox({**braids_16000(), OwnerIntent: OwnerIntent(kind="setup_change", confidence=0.9)})
     msg = inbound("Braids are now 16,000 for 2 hours", message_id="SM-dup")
     route(msg, tb)

@@ -7,6 +7,8 @@ WAITS maps each test to the build wave it needs. Until that wave ships the test 
 Tests not listed run on contracts + tests/fakes.py only and must pass now."""
 from __future__ import annotations
 
+from fakes import as_web_owner
+
 import re
 import sqlite3
 import threading
@@ -14,7 +16,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
-from fakes import (NOW, TZ, Crash, FakeOutboxStore, booking_item, make_toolbox, make_twilio_toolbox, seed_booking,
+from fakes import (NOW, authorised_ctx, TZ, Crash, FakeOutboxStore, booking_item, make_toolbox, make_twilio_toolbox, seed_booking,
                    seed_client, seed_quote, seed_thread)
 from pydantic import ValidationError
 from test_google_link import w  # noqa: F401  (fixture)
@@ -83,8 +85,8 @@ def book(tb, input_id="m1", cid=None, start_h=24, body=None):
 
 
 def run(tb, a, **kw):
-    kw.setdefault("autonomy_decided", True)
-    return X.execute(a, tb, item=booking_item(id=a.input_id or "x", sender=ADA), **kw)
+    item = booking_item(id=a.input_id or "x", sender=ADA)
+    return X.execute(a, tb, ctx=authorised_ctx(tb, a, item), **kw)
 
 
 LEASE = timedelta(minutes=10)
@@ -393,6 +395,7 @@ def test_crash_cancel_after_cancel_event(monkeypatch):
     assert tb.store.get_booking(b.id).status == "cancelled"
 
 
+@as_web_owner
 def test_crash_config_after_save_config(monkeypatch):
     from backoffice.contracts.config import ConfigExtraction, ServiceDraft
     from backoffice.contracts.tools import OwnerInbound
@@ -512,7 +515,7 @@ def test_guard_replayed_batch_message():
 def test_guard_replayed_onboarding_message_one_draft():
     from backoffice.contracts.config import ConfigExtraction, ServiceDraft
     from backoffice.contracts.tools import OwnerInbound
-    from backoffice.core.owner_commands import handle_owner_message
+    from fakes import owner_cmd as handle_owner_message
     ext = ConfigExtraction(services=[ServiceDraft(name="Braids", price=16000, duration_min=120, confidence=0.95)])
     from backoffice.contracts.llm_steps import OwnerIntent
     tb = mk({ConfigExtraction: ext, OwnerIntent: OwnerIntent(kind="setup_change", confidence=0.9)})
@@ -585,7 +588,8 @@ def test_guard_batch_paused_then_resume_rest_only():
         return r
     tb.mail.send = pause_after_one
     say(tb, f"{ap.id} 1")
-    assert len(tb.mail.sent) == 1 and tb.store.get_approval(ap.id).decision == "pending"
+    assert len(tb.mail.sent) == 1 and tb.store.get_approval(ap.id).decision == "approved"  # B2: partial stop
+    assert not tb.store.get_approval(ap.id).executed_hash
     tb.mail.send = real
     tb.store.set_paused(False)
     say(tb, f"{ap.id} 1")
@@ -594,6 +598,19 @@ def test_guard_batch_paused_then_resume_rest_only():
     assert len([a for a in tb.store.list_approvals() if a.kind == "owner_task"]) == 1, "no second approval row"
 
 
+def test_guard_batch_paused_before_any_send_stays_pending():
+    from test_m2d_owner_tasks import say
+    tb, ap = _batch_tb(3)
+    tb.store.set_paused(True)
+    say(tb, f"{ap.id} 1")
+    got = tb.store.get_approval(ap.id)
+    assert tb.mail.sent == [] and got.decision == "pending" and got.executed_hash == ""
+    tb.store.set_paused(False)
+    say(tb, f"{ap.id} 1")
+    assert len(tb.mail.sent) == 3
+
+
+@as_web_owner
 def test_guard_batch_crash_resumes_at_recipient_3(monkeypatch):
     tb, ap = _batch_tb(4)
     real, n = tb.mail.send, {"n": 0}
@@ -622,6 +639,7 @@ def _batch(tb, rcpts, body=None):
         recipients=rcpts, subject="Hi", body=body or f"News.\n{disc(tb)}"))
 
 
+@as_web_owner
 def test_nit2_per_recipient_check_and_rows():
     from backoffice.contracts.llm_steps import SelfCheckResult
     tb = mk()
@@ -646,16 +664,18 @@ def test_nit2_per_recipient_check_and_rows():
     assert isinstance(SelfCheckResult(), SelfCheckResult)
 
 
+@as_web_owner
 def test_nit2_single_caller_check_ignored_for_many():
-    from backoffice.contracts.llm_steps import SelfCheckResult
+    """exec-p3: no caller-supplied check exists; the executor checks the batch itself (N recipients, N sends)."""
     tb = mk()
-    bad = SelfCheckResult(recipient_matches=False, passed=False)
     r = ["a@example.org", "b@example.org"]
-    X.execute(_batch(tb, r), tb, item=booking_item(id="approval:7", sender="owner"), check=bad)
-    assert len(tb.mail.sent) == 2, "a caller check applies only when N == 1"
+    X.execute(_batch(tb, r), tb, item=booking_item(id="approval:7", sender="owner"))
+    assert len(tb.mail.sent) == 2
     tb1 = mk()
-    X.execute(_batch(tb1, r[:1]), tb1, item=booking_item(id="approval:7", sender="owner"), check=bad)
-    assert tb1.mail.sent == []
+    X.execute(_batch(tb1, r[:1]), tb1, item=booking_item(id="approval:7", sender="owner"))
+    assert len(tb1.mail.sent) == 1
+    with pytest.raises(TypeError):
+        X.execute(_batch(tb1, r), tb1, check=None)  # the parameter is gone
 
 
 # ============================ 12. NIT 4 ============================
@@ -716,6 +736,7 @@ def test_nit5_ctxless_owner_sends_audited():
 
 
 # ============================ 14. fail closed ============================
+@as_web_owner
 def test_fail_closed_outbox_unavailable(monkeypatch):
     tb = mk()
     monkeypatch.setattr(tb.store, "outbox_claim", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("db down")))
@@ -748,7 +769,8 @@ def test_resume_cancel_uses_store_only(monkeypatch):
     tb2.cal.events = dict(tb.cal.events)
     resume_as_new_process(monkeypatch, tb2)
     tb2.clock.set_now(tb.clock.now() + LEASE + timedelta(minutes=1))
-    assert X.execute(a, tb2, autonomy_decided=True).status == "done"
+    item = booking_item(id=a.input_id or "x", sender=ADA)  # the original item's sender (the resume re-checks the recipient)
+    assert X.execute(a, tb2, ctx=authorised_ctx(tb2, a, item)).status == "done"
     assert tb.store.get_booking(b.id).status == "cancelled"
 
 

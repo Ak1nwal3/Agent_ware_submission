@@ -353,8 +353,29 @@ STALE_TEXT = ("This email came to your previous Google account, so nothing was s
               "Reject it, or write to the customer yourself.")
 
 
+def _sender_check_text(ap) -> str:
+    """Email check lines from the stored ApprovedAction (hash-checked); '' for rows that carry none."""
+    if ap.kind != "action":
+        return ""
+    try:
+        from ..core.approvals import load_bound
+        aa = load_bound(ap)
+    except Exception:
+        return ""
+    d = " ".join(str(aa.auth_detail or "").split())[:120]
+    line = ("Sender verified" if aa.auth == "pass" else
+            f"Sender NOT verified ({d})" if aa.auth == "fail" and d else
+            "Sender NOT verified" if aa.auth == "fail" else "Sender check unavailable")
+    rt = " ".join(str(aa.reply_to_header or "").split())[:80]
+    if rt:  # core sets it only when it differs from the sender
+        line += f". Reply-To differs: {rt}"
+    return line
+
+
 def approval_item(ap, cfg, owner_channel: str = "telegram", stale_ids=frozenset()) -> dict:
-    base = {"id": ap.id, "kind": ap.kind, "tag": _tag(ap), "title": ap.action_proposed, "reason": ap.reason,
+    # the sender check rides in "reason" (the JS shows it as text), so no new item keys
+    reason = " ".join(x for x in (ap.reason, _sender_check_text(ap)) if x)
+    base = {"id": ap.id, "kind": ap.kind, "tag": _tag(ap), "title": ap.action_proposed, "reason": reason,
             "created_at": iso(ap.created_at)}
     if ap.kind == "config_draft":
         return {**base, "can_decide": False, "decide_via": "telegram", "can_edit": False,
@@ -414,19 +435,29 @@ def build_approvals(tools, status: str, owner_channel: str = "telegram") -> dict
     drafts = [a for a in pending if a.kind == "config_draft"]
     counts = {"pending": len(pending), "settings_drafts": len(drafts)}
     if status != "history":
-        return {"status": "pending", "counts": counts, "items": [approval_item(a, cfg, owner_channel, stale) for a in pending]}
+        items = [approval_item(a, cfg, owner_channel, stale) for a in pending]
+        for a in st.list_approvals("approved"):  # a batch that sent to some recipients and stopped: owner must see it
+            if a.kind == "owner_task" and not a.executed_hash:
+                it = approval_item(a, cfg, owner_channel, stale)
+                items.append({**it, "partly_sent": True, "title": f"Partly sent: {it['title']}"})
+        if any(i.get("partly_sent") for i in items):
+            counts["partly_sent"] = sum(1 for i in items if i.get("partly_sent"))
+        return {"status": "pending", "counts": counts, "items": items}
     now = _now(tools)
     via = _decided_via(st.audit_rows())
     items = []
-    for a in st.list_approvals():
+    allap = st.list_approvals()
+    replaced_by = {a.supersedes: a.id for a in allap if a.supersedes}
+    for a in allap:
         if a.decision == "pending":
             continue
         when = _utc(a.decided_at) or _utc(a.created_at)
         if when is None or now - when > timedelta(days=30):
             continue
         dv = owner_channel if a.kind == "config_draft" else via.get(a.id or -1, "")
-        items.append((when, {"id": a.id, "kind": a.kind, "tag": _tag(a), "title": a.action_proposed,
-                             "decision": a.decision, "decided_at": iso(a.decided_at), "decided_via": dv}))
+        items.append((when, {"id": a.id, "kind": a.kind, "tag": _tag(a), "decision": a.decision,
+                             "title": a.action_proposed + (f" (replaced by #{replaced_by[a.id]})" if a.decision == "superseded" and a.id in replaced_by else ""),
+                             "decided_at": iso(a.decided_at), "decided_via": dv}))
     items.sort(key=lambda t: t[0], reverse=True)
     return {"status": "history", "counts": counts, "items": [i for _, i in items[:100]]}
 
@@ -587,7 +618,9 @@ def build_summary(tools, tg: dict) -> dict:
         "last_activity_at": iso(newest.time) if newest else None,
         "tick_seconds": tick_seconds(),
         "schedule": schedule_info(),
-        "needs_you": [approval_item(a, cfg, "telegram", stale_approval_ids(tools)) for a in actionable[:3]],
+        "needs_you": [approval_item(a, cfg, "telegram", stale_approval_ids(tools)) for a in actionable[:3]]
+        + [{**approval_item(a, cfg, "telegram"), "partly_sent": True, "title": f"Partly sent: {a.action_proposed}"}
+           for a in _safe(lambda: st.list_approvals("approved"), []) if a.kind == "owner_task" and not a.executed_hash][:3],
         "recent": recent,
         "upcoming": upcoming,
         "connections": {"telegram": _tg_conn(tg), "gmail": g["gmail"], "calendar": g["calendar"],

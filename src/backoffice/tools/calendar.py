@@ -5,6 +5,7 @@ The config can change at runtime (owner onboarding apply, rule 14), so callers m
 """
 from __future__ import annotations
 
+import logging
 import os
 from datetime import datetime, timedelta
 from typing import Callable
@@ -13,6 +14,8 @@ from zoneinfo import ZoneInfo
 from ..contracts.config import BusinessConfig
 from ..contracts.tools import CalendarEvent
 
+log = logging.getLogger(__name__)
+_MAX_PAGES = 10
 _DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
 
@@ -20,9 +23,8 @@ class GoogleCalendarClient:
     def __init__(self, cfg: BusinessConfig, service=None, calendar_id: str | None = None,
                  cfg_provider: Callable[[], BusinessConfig | None] | None = None):
         if service is None:
-            from googleapiclient.discovery import build
-            from .google_auth import BASE_SCOPES, get_credentials
-            service = build("calendar", "v3", credentials=get_credentials(BASE_SCOPES), cache_discovery=False)
+            from .google_auth import BASE_SCOPES, build_service, get_credentials
+            service = build_service("calendar", "v3", get_credentials(BASE_SCOPES))
         self._svc, self._cfg = service, cfg
         self._cal = calendar_id or os.environ.get("GOOGLE_CALENDAR_ID", "primary")
         self._cfg_provider = cfg_provider
@@ -47,12 +49,27 @@ class GoogleCalendarClient:
         res = self._svc.freebusy().query(body=body).execute()
         return res["calendars"][self._cal].get("busy", [])
 
-    def _free(self, cfg: BusinessConfig, start: datetime, end: datetime) -> bool:
+    def _free(self, cfg: BusinessConfig, start: datetime, end: datetime, ignore_event_id: str | None = None) -> bool:
         buf = timedelta(minutes=cfg.buffer_minutes)
-        return not self._busy(cfg, start - buf, end + buf)
+        if ignore_event_id is None:
+            return not self._busy(cfg, start - buf, end + buf)
+        # Same busy rules as freebusy: cancelled and "transparent" (free) events do not block, all-day events do.
+        token = None
+        for _ in range(_MAX_PAGES):
+            res = self._svc.events().list(calendarId=self._cal, timeMin=(start - buf).isoformat(),
+                                          timeMax=(end + buf).isoformat(), singleEvents=True,
+                                          pageToken=token).execute()
+            if any(e.get("id") != ignore_event_id and e.get("status") != "cancelled"
+                   and e.get("transparency") != "transparent" for e in res.get("items", [])):
+                return False
+            token = res.get("nextPageToken")
+            if not token:
+                return True
+        log.warning("calendar is_free: %d pages without an end, treating the slot as busy", _MAX_PAGES)
+        return False  # fail closed
 
-    def is_free(self, start: datetime, end: datetime) -> bool:
-        return self._free(self._live(), start, end)
+    def is_free(self, start: datetime, end: datetime, ignore_event_id: str | None = None) -> bool:
+        return self._free(self._live(), start, end, ignore_event_id)
 
     def find_free_slots(self, day: datetime, minutes: int, limit: int = 3) -> list[datetime]:
         cfg = self._live()

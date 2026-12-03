@@ -2,6 +2,8 @@
 notes/research Docs workspace, business questions, email_customers. Fakes only; the LLM is scripted. Rules 2-14."""
 from __future__ import annotations
 
+from fakes import as_web_owner
+
 import itertools
 import json
 from datetime import datetime, timedelta
@@ -14,7 +16,7 @@ from backoffice.contracts.config import ConfigExtraction, ServiceDraft
 from backoffice.contracts.db import Approval, Booking, Client, Thread
 from backoffice.contracts.llm_steps import EmailCustomersPlan, OwnerIntent, ResearchResult, ResearchSource
 from backoffice.contracts.tools import OwnerInbound
-from backoffice.core.owner_commands import handle_owner_message as owner_cmd
+from fakes import owner_cmd as owner_cmd
 from backoffice.core.pipeline import process_input
 
 _ids = itertools.count(1)
@@ -481,10 +483,17 @@ def test_18_preview_then_yes_one_email_each_with_disclosure_and_live_config_pric
     svcs = [s.model_copy(update={"price": 6500}) if s.name == "Haircut" else s for s in tb.config.services]
     tb.config = tb.config.model_copy(update={"services": svcs})  # owner changed the price meanwhile (rule 2)
     out = say(tb, "yes")
+    # exec-p3 owner decision (b): the price changed before "yes" -> nothing is sent, the old task is superseded,
+    # and a fresh card shows the new price. Never the old price, never a silent send at the new one.
+    assert tb.mail.sent == [] and dec(tb, pend[0].id) == "superseded"
+    fresh = [a for a in tb.store.list_approvals("pending") if a.kind == "owner_task"]
+    assert len(fresh) == 1 and fresh[0].id != pend[0].id and fresh[0].supersedes == pend[0].id
+    assert "6,500" in joined(out) and "5,000" not in fresh[0].action_json
+    out = say(tb, "yes")
     assert sorted(m["to"] for m in tb.mail.sent) == ["ada@example.org", "bola@example.org"]
     for m in tb.mail.sent:
         assert tb.config.ai_disclosure in m["body"] and "6,500" in m["body"] and "5,000" not in m["body"]
-    assert dec(tb, pend[0].id) == "approved" and "Sent 2 emails" in joined(out)
+    assert dec(tb, fresh[0].id) == "approved" and "Sent 2 emails" in joined(out)
 
 
 def test_18b_owner_written_addresses_never_become_recipients_and_owner_address_excluded():
@@ -524,23 +533,28 @@ def test_19_rate_limit_sends_ten_creates_remainder_continue_after_window():
     out = joined(say(tb, "yes"))
     assert len(tb.mail.sent) == 10 and "14 waiting" in out and "*continue*" in out
     # exec-p2: on a stop the SAME approval stays pending (no remainder approval); the outbox skips what was sent
-    rest = [a for a in tb.store.list_approvals("pending") if a.kind == "owner_task"]
+    from backoffice.core import owner_focus
+    rest = [a for a in owner_focus.pending_sorted(tb.store) if a.kind == "owner_task"]
+    # B2: a partial stop is "approved" with an empty executed_hash (claimed), and still listed as open work
     assert len(rest) == 1 and len(rest[0].payload["recipients"]) == 24
+    assert dec(tb, rest[0].id) == "approved" and not tb.store.get_approval(rest[0].id).executed_hash
     again = joined(say(tb, "continue"))  # same hour: nothing more goes out, the task stays pending
     assert "Nothing sent" in again and "10 sent earlier, 14 waiting" in again  # N3: replays are not new sends
-    assert len(tb.mail.sent) == 10 and dec(tb, rest[0].id) == "pending"
+    assert len(tb.mail.sent) == 10 and dec(tb, rest[0].id) == "approved"
+    assert not tb.store.get_approval(rest[0].id).executed_hash
     tb.clock._now += timedelta(minutes=61)
     assert "Which task?" in joined(say(tb, "continue"))  # focus went stale: never guess
     say(tb, "pending")
     say(tb, "continue")
     assert len(tb.mail.sent) == 20 and len({m["to"] for m in tb.mail.sent}) == 20  # only the rest, no repeats
-    nxt = [a for a in tb.store.list_approvals("pending") if a.kind == "owner_task"]
+    nxt = [a for a in owner_focus.pending_sorted(tb.store) if a.kind == "owner_task"]
     assert len(nxt) == 1 and nxt[0].id == rest[0].id
     tb.clock._now += timedelta(minutes=61)
     say(tb, "pending")
     say(tb, "continue")
     assert len(tb.mail.sent) == 24 and len({m["to"] for m in tb.mail.sent}) == 24
-    assert tb.store.list_approvals("pending") == [] and dec(tb, rest[0].id) == "approved"
+    assert owner_focus.pending_sorted(tb.store) == [] and dec(tb, rest[0].id) == "approved"
+    assert tb.store.get_approval(rest[0].id).executed_hash
 
 
 def test_20_paused_sends_nothing_task_stays_pending_resume_then_yes_works():
@@ -645,22 +659,23 @@ def test_b1_replayed_continue_sends_no_second_batch_and_replayed_id_reply_says_a
     assert len(tb2.mail.sent) == n and dec(tb2, a2) == "pending"
 
 
+@as_web_owner
 def test_nit1_execute_skips_recipients_already_sent_in_a_previous_run():
     tb = mail_tb(["ada@example.org", "bola@example.org", "cy@example.org"])
     _, pend = preview(tb)
-    real, state = tb.mail.send, {"down": True}
+    real = tb.mail.send
 
-    def flaky(to, subject, body, thread_id=None):
-        if state["down"] and to == "bola@example.org":
-            raise RuntimeError("send failed")
-        return real(to, subject, body, thread_id)
-    tb.mail.send = flaky
+    def pause_after_one(*a, **k):  # a stop partway: the approval stays claimed (approved, no executed_hash)
+        r = real(*a, **k)
+        tb.store.set_paused(True)
+        return r
+    tb.mail.send = pause_after_one
     from backoffice.core import owner_mail
     owner_mail.execute(pend[0], tb)
-    first = sorted(m["to"] for m in tb.mail.sent)
-    assert first == ["ada@example.org", "cy@example.org"]
-    state["down"] = False
-    owner_mail.execute(pend[0], tb)  # re-run of the same approval (crash/restart)
+    assert len(tb.mail.sent) == 1
+    tb.mail.send = real
+    tb.store.set_paused(False)
+    owner_mail.execute(tb.store.get_approval(pend[0].id), tb)  # re-run of the same approval (crash/restart)
     assert sorted(m["to"] for m in tb.mail.sent) == ["ada@example.org", "bola@example.org", "cy@example.org"]
 
 

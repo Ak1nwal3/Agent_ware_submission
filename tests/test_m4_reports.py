@@ -10,7 +10,7 @@ from fakes import (NOW, TZ, make_toolbox, pending_booking_approval, seed_booking
                    seed_document, seed_quote)
 
 from backoffice.contracts.tools import OwnerInbound
-from backoffice.core.owner_commands import handle_owner_message
+from fakes import owner_cmd as handle_owner_message
 from backoffice.scheduler.jobs import run_due
 
 OTHER = "whatsapp:+2348999999999"

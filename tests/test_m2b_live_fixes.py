@@ -17,7 +17,7 @@ from fakes import (NOW, OWNER, TZ, booking_item, booking_script, load_cfg, make_
 from backoffice.contracts.llm_steps import Classification, Extraction, LineItem
 from backoffice.contracts.tools import MailMessage, OwnerInbound
 from backoffice.core import owner_text as OT
-from backoffice.core.owner_commands import handle_owner_message
+from fakes import owner_cmd as handle_owner_message
 from backoffice.core.pipeline import process_input
 
 CFG = load_cfg()
@@ -230,7 +230,7 @@ def test_15_gmail_get_thread_oldest_first_from_me_read_only():
     users.getProfile.return_value.execute.return_value = {"emailAddress": "Me@Biz.example"}
     users.threads.return_value.get.return_value.execute.return_value = {
         "messages": [{"id": "a"}, {"id": "b"}, {"id": "c"}]}
-    raws = {"a": _raw("old@x.example", "first", 1000), "b": _raw("Me <me@biz.example>", "second", 2000),
+    raws = {"a": _raw("old@x.example", "first", 1000), "b": {**_raw("Me <me@biz.example>", "second", 2000), "labelIds": ["SENT"]},
             "c": _raw("cust@x.example", "third", 3000)}
     users.messages.return_value.get.side_effect = lambda userId, id, format: MagicMock(
         **{"execute.return_value": raws[id]})

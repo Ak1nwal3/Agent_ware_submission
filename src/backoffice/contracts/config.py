@@ -78,6 +78,7 @@ class BusinessConfig(BaseModel):
     trust: Trust
     demo_mode: DemoMode = DemoMode()
     email_rate_limit_per_hour: int = Field(20, ge=1)
+    blocklist: list[str] = []  # exec-p4: "x@y.com" or "@y.com"; built-in no-reply patterns are code (gates._NOREPLY)
     ai_disclosure: str = Field(
         "This message was sent by an AI assistant on behalf of the business.", min_length=20)
 
@@ -167,7 +168,9 @@ PROTECTED_PATHS = {"trust", "autonomy", "email_rate_limit_per_hour", "demo_mode"
 # timezone and currency stay out on purpose: changing them alters prices and the clock.
 # Single source of truth (moved here from onboarding/apply.py; apply.py and store/config_loader.py import it).
 SETUP_FIELDS = ("services", "hours", "buffer_minutes", "appointment_minutes", "follow_ups",
-                "business_name", "contact", "signature", "reminder_hours_before")
+                "business_name", "contact", "signature", "reminder_hours_before", "blocklist")
+# A draft (voice, photo, text) can never write the blocklist: only an owner blocklist_change does (exec-p4).
+DRAFT_FORBIDDEN = {"blocklist"}
 assert not set(SETUP_FIELDS) & PROTECTED_PATHS  # a setup field can never be a protected path
 
 
@@ -187,7 +190,7 @@ def apply_draft(current: BusinessConfig, draft: ConfigDraft) -> BusinessConfig:
     data = current.model_dump()
     skip = {id(c) for c in unresolved(draft)}
     for ch in draft.changes:
-        if id(ch) in skip or ch.path in PROTECTED_PATHS or ch.path not in data:
+        if id(ch) in skip or ch.path in PROTECTED_PATHS or ch.path in DRAFT_FORBIDDEN or ch.path not in data:
             continue
         if ch.path == "services":
             by_name = {s["name"].lower(): s for s in data["services"]}

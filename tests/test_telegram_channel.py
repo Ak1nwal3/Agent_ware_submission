@@ -14,7 +14,7 @@ from backoffice.channels.telegram import TelegramOwnerChannel, format_html, spli
 from backoffice.contracts.config import BusinessConfig, Trust
 from backoffice.contracts.tools import Button, OwnerInbound
 from backoffice.core import owner_buttons as OB
-from backoffice.core.owner_commands import handle_owner_message
+from fakes import owner_cmd as handle_owner_message
 from backoffice.core.pipeline import process_input
 from backoffice.store.sqlite import SqliteStore
 

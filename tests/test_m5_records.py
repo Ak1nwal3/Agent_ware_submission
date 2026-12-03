@@ -11,7 +11,7 @@ from backoffice.contracts.llm_steps import Classification, Extraction, LineItem
 from backoffice.contracts.pipeline import InboundItem
 from backoffice.contracts.tools import ActionBlocked, Attachment, OwnerInbound
 from backoffice.core.approvals import execute_approval
-from backoffice.core.owner_commands import handle_owner_message
+from fakes import owner_cmd as handle_owner_message
 from backoffice.core.pipeline import process_input
 from backoffice.core.scheduling import local
 from backoffice.scheduler.jobs import run_due
@@ -457,8 +457,8 @@ def test_24_taken_slot_offers_slots_then_pick_approve_moves_once():
     mv = tb.tool_calls("calendar.move_event")
     assert len(mv) == 1 and mv[0][1]["start"] == pick
     assert booking_row(tb).status == "moved" and len(tb.mail.sent) == 2 and "NGN 5,000" in tb.mail.sent[1]["body"]
-    again = execute_approval(ap, tb)  # replayed approve: no second move
-    assert len(tb.tool_calls("calendar.move_event")) == 1 and again.outcome == "acted"
+    again = execute_approval(ap, tb)  # replayed approve on a decided approval: "Already decided." (exec-p3), no second move
+    assert len(tb.tool_calls("calendar.move_event")) == 1 and again.detail == "Already decided."
     say(tb, f"{ap.id} 1")
     assert len(tb.tool_calls("calendar.move_event")) == 1 and len(tb.mail.sent) == 2
 

@@ -56,6 +56,7 @@ _FLAG_WORDS = {
     "price_mismatch": "They quoted a price that differs from your list.",
     "discount_request": "They asked for a discount.",
     "impersonation": "The sender address looks like a copy of a trusted address.",
+    "unverified_sender": "I could not verify who sent this, so I did not reply to anyone.",
     "injection_attempt": "The message tries to give me instructions. I ignored them.",
     "payment_detail_change": "It asks to use new or changed bank details. I paid nothing and logged nothing.",
     "amount_mismatch": "The total does not match subtotal plus tax. Nothing was logged.",
@@ -85,12 +86,25 @@ _HOLD = {"sent": MAIL + " Holding reply sent. They were told a person will reply
          "already": MAIL + " Holding reply was already sent earlier in this thread."}
 
 
+def auth_line(auth: str, detail: str = "") -> str:
+    d = f" ({esc(detail, 120)})" if detail else ""
+    if auth == "pass":
+        return f"*Sender:* verified{d}"
+    if auth == "fail":
+        return f"*Sender:* NOT verified{d}. Check before you approve."
+    return "*Sender:* not verified (no Gmail check)"
+
+
 def approval_request(cfg, ap_id, cls_type, sender, ext, flags, why, snippet, holding_note, can_approve,
-                     picked=False) -> str:
+                     picked=False, auth="none", auth_detail="", reply_to_header="") -> str:
     flags = list(flags or [])
     title = {"complaint": "Complaint", "refund": "Refund"}.get(cls_type)
     head = (f"{BELL} *Approval #{ap_id}* - slot picked" if picked else f"{STOP} *Approval #{ap_id}* - {title}" if title else f"{BELL} *Approval #{ap_id}* - needs you")
     lines = [f"*From:* {esc(sender, 80)}"]
+    if auth != "none" or "unverified_sender" in flags:  # an ordinary unchecked customer keeps the old card text
+        lines.append(auth_line(auth, auth_detail))
+    if reply_to_header:
+        lines.append(f"*Reply-To differs:* {esc(reply_to_header, 80)}")
     if cls_type == "booking":
         name = (ext.service if ext else None) or ""
         svc = cfg.find_service(name) if name else None
@@ -304,12 +318,15 @@ def today_agenda(cfg, day, rows, pending_count: int) -> str:
 
 
 def daily_summary(business, day_label, new_inputs: int, bookings: int, quotes_sent: int, documents: int,
-                  approvals, failures: int) -> str:
+                  approvals, failures: int, blocked: int = 0) -> str:
     """Counts since the last summary; approvals are (id, short action). No customer text, no secrets."""
     lines = [f"{CLIP} *Daily summary* - {esc(business, 60)} ({esc(day_label, 20)})", "",
              f"New messages: {int(new_inputs)}", f"Bookings today: {int(bookings)}",
              f"Quotes sent: {int(quotes_sent)}", f"Documents logged: {int(documents)}",
-             f"Failures: {int(failures)}", ""]
+             f"Failures: {int(failures)}"]
+    if blocked > 0:
+        lines.append(f"Blocked senders (no reply sent): {int(blocked)}")
+    lines.append("")
     approvals = list(approvals or [])
     if approvals:
         lines.append(f"*Waiting for you:* {len(approvals)}")
@@ -333,12 +350,29 @@ def weekly_report(business, week: str, bookings: int, quotes_sent: int, quotes_w
     return safe_text("\n".join(lines))[:_REPORT_CAP]
 
 
+def blocked_added(e): return f"{OK} *Blocked {esc(e, 80)}*\nI will not reply to anything from it. Send *unblock {esc(e, 80)}* to undo."
+def blocked_removed(e): return f"{OK} *Unblocked {esc(e, 80)}*\nI will handle its emails normally again."
+def blocked_own(e): return f"{INFO} That is your own address or domain, so I did not block it."
+def blocked_not_listed(e): return f"{INFO} {esc(e, 80)} is not on the list."
+def blocked_already(e): return f"{INFO} {esc(e, 80)} is already blocked."
+def blocked_builtin(): return f"{INFO} no-reply addresses are always skipped. That cannot be changed."
+def blocked_bad(): return f"{Q} Send *block name@example.com* or *block @example.com*."
+def blocked_limit(): return f"{INFO} The blocklist is full (200). Unblock one first."
+def blocklist_view(entries) -> str:
+    entries = list(entries)
+    head = f"{INFO} *Blocklist*\nno-reply, do-not-reply, mailer-daemon, postmaster and bounce addresses are always skipped."
+    if not entries:
+        return head + "\nNo other blocked senders."
+    more = f"\n...and {len(entries) - 30} more" if len(entries) > 30 else ""
+    return head + "\n" + "\n".join(f"- {esc(e, 80)}" for e in entries[:30]) + more
 def paused(): return f"{PAUSE} *Paused*\nAll outgoing actions are stopped. Send *resume* to continue."
 def resumed(): return f"{PLAY} *Resumed*\nOutgoing actions are on again."
 def not_done(i, detail): return f"{NO} *#{i} not done*\n{esc(detail, 200)}\nStill pending. Try *{i} 2 your text* or *{i} 3*."
+def closed(i, detail): return f"{INFO} *#{i} closed*\n{esc(detail, 200)}"
 def stale_refused(i, detail): return f"{NO} *#{i} not sent*\n{esc(detail, 200)}\nSend *{i} 3* to reject it."
 def no_such(i, pending_ids): return f"{Q} *No approval #{i}*\nWaiting for you: {_ids(pending_ids)}"
 def already(i, decision): return f"{INFO} *#{i} already {esc(decision, 20)}*"
+def stop_busy(i): return f"{INFO} *A send is still in progress for #{i}; try again in a minute.*"
 def needs_text(i): return f"{PEN} *#{i} needs text*\nSend: *{i} 2 your reply text*"
 def unsupported(i): return f"{INFO} *#{i} not supported yet*"
 def command_failed(): return f"{NO} *Command failed*\nNothing was changed."
@@ -384,12 +418,20 @@ def plan_preview(n: int, subject: str, body: str) -> str:
             f"*Message:*\n{safe_text(body)}\n\nReply *yes* to send, *no* to cancel.")
 
 
-def plan_result(sent: int, failed: int, waiting: int, why: str = "") -> str:
+def stopped() -> str: return f"{INFO} *Stopped*\nThe rest were not emailed. Customers already emailed stay emailed."
+
+
+def plan_result(sent: int, failed: int, waiting: int, why: str = "", bad: list[str] | None = None,
+                skipped: list[str] | None = None) -> str:
     if not sent:
         return f"{NO} *Nothing sent*\n{esc(why, 200)}\nStill pending. Say *yes* to try again or *no* to cancel."
     out = f"{OK} *Sent {sent} email{'s' if sent != 1 else ''}*"
     if failed:
         out += f"\n{failed} could not be sent and were skipped."
+        if bad:
+            out += f" Not sent to: {', '.join(esc(b, 254) for b in bad[:5])}" + (f" +{len(bad) - 5} more" if len(bad) > 5 else "") + ". Email them yourself or start a new request."
+    if skipped:
+        out += f"\nSkipped {len(skipped)} blocked: {', '.join(esc(b, 254) for b in skipped[:5])}" + (f" +{len(skipped) - 5} more" if len(skipped) > 5 else "")
     if waiting:
         out += f"\n{waiting} waiting - say *continue*. ({esc(why, 80)})"
     return out

@@ -2,37 +2,36 @@
 from __future__ import annotations
 
 from datetime import datetime
-from email.utils import parseaddr
 from typing import Any
 
-from backoffice.contracts.actions import Action, BookArgs, MailboxArgs, SendReplyArgs, SheetsRowArgs
+from backoffice.contracts.actions import (Action, BookArgs, MailboxArgs, RescheduleArgs, SendReplyArgs,
+                                          SheetsRowArgs)
 from backoffice.contracts.config import Service
-from backoffice.contracts.db import Approval, Booking
-from backoffice.contracts.llm_steps import ActResult, Classification, Decision, Extraction, SelfCheckResult
+from backoffice.contracts.llm_steps import ActResult, Classification, Decision, Extraction
 from backoffice.contracts.tools import ActionBlocked
 
 from . import executor as X
 from .audit import audit
 from .executor import Ctx  # noqa: F401  (moved to executor; re-exported)
 from .blocked import blocked_text, is_pause_like, sheets_hold
-from . import owner_buttons as OB, owner_focus, owner_text as OT
+from . import owner_text as OT
 from .owner_text import safe_text  # noqa: F401  (re-exported)
-from .scheduling import clean_name, local
+from .safety import redact_secrets
+from .scheduling import choose_slot, clean_name, local, render_booking_email, render_reschedule_email
 
 
-def _send(ctx: Ctx, subject: str, body: str, reason: str, *, reply_type: str = "answer",
-          check: SelfCheckResult | None = None, items=(), slot=None) -> Any:
+def _send(ctx: Ctx, subject: str, body: str, reason: str, *, reply_type: str = "answer", items=(), slot=None) -> Any:
     it = ctx.item  # recipient is ALWAYS the header sender (rule 3)
     o = X.execute(Action(kind="send_reply", origin=ctx.origin, provenance=f"gmail:{it.id}", input_id=ctx.key_id,
                          args=SendReplyArgs(reply_type=reply_type, to=it.sender, subject=subject, body=body,
                                             thread_id=it.thread_id, line_items=list(items), slot=slot)),
-                  ctx.tools, ctx=ctx, check=check, autonomy_decided=True, reason=reason)
+                  ctx.tools, ctx=ctx, reason=reason)
     return X.unwrap(o).result.get("message_id")
 
 
 def _mailbox(ctx: Ctx, **kw) -> None:
     X.execute(Action(kind="mailbox", origin=ctx.origin, input_id=ctx.item.id,
-                     args=MailboxArgs(message_id=ctx.item.id, **kw)), ctx.tools, ctx=ctx, autonomy_decided=True)
+                     args=MailboxArgs(message_id=ctx.item.id, **kw)), ctx.tools, ctx=ctx)
 
 
 def _label(ctx: Ctx, label: str) -> None:
@@ -43,18 +42,24 @@ def _mark_handled(ctx: Ctx) -> None:
     _mailbox(ctx, mark_read=True)
 
 
-def act_booking(ctx: Ctx, svc: Service, slot: tuple[datetime, datetime], subject: str, body: str,
-                client_name: str | None, notify: bool = True, check: SelfCheckResult | None = None) -> ActResult:
+def run_book(ctx: Ctx, args: BookArgs):
+    it = ctx.item
+    return X.execute(Action(kind="book", origin=ctx.origin, provenance=f"gmail:{it.id}", input_id=ctx.key_id, args=args),
+                     ctx.tools, ctx=ctx)
+
+
+def check_text(o) -> str:
+    return "blocked by self-check: " + ("; ".join(o.reasons) or "tone")
+
+
+def finish_booking(ctx: Ctx, o, args: BookArgs) -> ActResult:
+    """Post-steps of a booking the executor ran (also used by approvals): label, mark read, quote won, owner notice."""
     t, it = ctx.tools, ctx.item
-    o = X.execute(Action(kind="book", origin=ctx.origin, provenance=f"gmail:{it.id}", input_id=ctx.key_id,
-                         args=BookArgs(service=svc.name, start=slot[0], end=slot[1], client_name=client_name,
-                                       subject=subject, body=body, notify=notify, to=it.sender,
-                                       thread_id=it.thread_id, client_id=ctx.client_id or None)),
-                  t, ctx=ctx, check=check, autonomy_decided=True)
     if (r := o.result.get("act")) is not None:
         return r
+    if o.status in ("refused", "queued") and o.check is not None:  # the executor's own self-check refused it
+        return ActResult(outcome="failed", detail=check_text(o))
     X.unwrap(o)  # a calendar hold (or an unexpected refusal) propagates to the caller as before
-    eid = o.result["event_id"]
     _label(ctx, "backoffice/booking")
     _mark_handled(ctx)
     # the booking row and the Clients-sheet row are executor steps (store_booking, sheets_sync)
@@ -66,9 +71,19 @@ def act_booking(ctx: Ctx, svc: Service, slot: tuple[datetime, datetime], subject
                 audit(t, it, "tool_call", "store.upsert_quote", f"quote {q.id} won", "booking confirmed", ctx.flags)
     except Exception:
         pass  # cosmetic: never affects the booking
-    if notify:  # to_owner audits and swallows failures: the booking is done, never rolled back for a notice
-        ctx.to_owner(OT.booking_notice(t.config, svc, it.sender, slot, client_name))
-    return ActResult(outcome="acted", detail=f"booked {svc.name}")
+    if args.notify:  # to_owner audits and swallows failures: the booking is done, never rolled back for a notice
+        svc = t.config.find_service(args.service)
+        if svc is not None:
+            ctx.to_owner(OT.booking_notice(t.config, svc, it.sender, (args.start, args.end), args.client_name))
+    return ActResult(outcome="acted", detail=f"booked {args.service}")
+
+
+def act_booking(ctx: Ctx, svc: Service, slot: tuple[datetime, datetime], subject: str, body: str,
+                client_name: str | None, notify: bool = True, items=()) -> ActResult:
+    args = BookArgs(service=svc.name, start=slot[0], end=slot[1], client_name=client_name, subject=subject, body=body,
+                    line_items=[(n, float(p)) for n, p in items], notify=notify, to=ctx.item.sender,
+                    thread_id=ctx.item.thread_id, client_id=ctx.client_id or None)
+    return finish_booking(ctx, run_book(ctx, args), args)
 
 
 def sync_client_row(ctx: Ctx, client_id: int | None, name: str = "") -> None:
@@ -107,12 +122,12 @@ def sync_client_row(ctx: Ctx, client_id: int | None, name: str = "") -> None:
 
 def _sheet(ctx: Ctx, args: SheetsRowArgs, reason: str = "sync client row"):
     return X.execute(Action(kind="sheets_row", origin=ctx.origin, input_id=ctx.key_id, args=args), ctx.tools,
-                     ctx=ctx, autonomy_decided=True, reason=reason)
+                     ctx=ctx, reason=reason)
 
 
-def act_clarify(ctx: Ctx, subject: str, body: str, check: SelfCheckResult | None = None) -> ActResult:
+def act_clarify(ctx: Ctx, subject: str, body: str) -> ActResult:
     try:
-        _send(ctx, subject, body, "one clarifying question", reply_type="clarify", check=check)
+        _send(ctx, subject, body, "one clarifying question", reply_type="clarify")
     except ActionBlocked as b:
         if is_pause_like(b.reason):
             return ActResult(outcome="paused", detail="paused")
@@ -125,49 +140,75 @@ def act_clarify(ctx: Ctx, subject: str, body: str, check: SelfCheckResult | None
     return ActResult(outcome="clarified", detail="asked one question")
 
 
+def build_ask_args(ctx: Ctx, proposed: str, ext: Extraction | None, picked: datetime | None,
+                   extra: dict | None) -> BookArgs | RescheduleArgs | None:
+    """The exact action Approve will run, fixed NOW (exec-p3 decision 4), rendered in code with live prices. None =
+    nothing executable (Approve only marks handled; Edit still sends the owner's text)."""
+    t, it, cfg = ctx.tools, ctx.item, ctx.tools.config
+    if proposed == "confirm_booking":
+        svc = cfg.find_service(ext.service or "") if ext and ext.service else None
+        if svc is None or {"unknown_item", "invalid_date"} & set(ctx.flags):
+            return None
+        e2 = ext.model_copy(update={"requested_start": picked, "requested_end": None}) if picked is not None else ext
+        slot = choose_slot(cfg, t.calendar, e2, t.clock.now())  # may raise ActionBlocked (calendar off): callers decide
+        if slot is None:
+            return None
+        subject, body, items = render_booking_email(cfg, svc, slot[0], slot[1], ext.client_name)
+        return BookArgs(service=svc.name, start=slot[0], end=slot[1], client_name=ext.client_name, subject=subject,
+                        body=body, line_items=[(n, float(p)) for n, p in items], notify=False, to=it.sender,
+                        thread_id=it.thread_id, client_id=ctx.client_id or None)
+    if proposed == "reschedule" and picked is not None and (extra or {}).get("booking_id"):
+        from . import records as R  # lazy: records imports this module
+        return R.build_reschedule_args(ctx, extra["booking_id"], ext.client_name if ext else None, picked)
+    return None
+
+
 def act_ask_owner(ctx: Ctx, decision: Decision, cls: Classification, ext: Extraction | None,
                   subject: str | None = None, snippet: str = "", picked: datetime | None = None,
                   extra: dict | None = None) -> ActResult:
+    from . import approvals as AP  # lazy: approvals imports this module
     t, it = ctx.tools, ctx.item
     why = decision.needs_owner_because or decision.reason
-    if picked is not None:  # the slot the customer picked from OUR offer; no end, Approve recomputes it
+    ctx.verdict = decision.model_copy(update={"action": "ask_owner"})  # this path only asks, whatever the caller passed
+    if picked is not None:  # the slot the customer picked from OUR offer, held in OUR thread row
         ext = (ext or Extraction()).model_copy(update={"requested_start": picked, "requested_end": None})
     subj = subject if subject is not None else it.subject
-    summary = OT.esc(f"{cls.type} from {ctx.who}: {(ext.service if ext and ext.service else subj)[:40]}", 160)
+    ask = X.AskInfo(
+        summary=OT.esc(f"{cls.type} from {ctx.who}: {(ext.service if ext and ext.service else subj)[:40]}", 160),
+        reason=safe_text(decision.reason or why), why=why, type=cls.type, proposed=decision.proposed,
+        snippet=redact_secrets(snippet)[:300], flags=list(ctx.flags), holding_note=ctx.holding_note,
+        holding_sent=ctx.holding_sent, picked_slot=picked is not None, message_id=it.id, subject=subj[:200],
+        client_name=ext.client_name if ext else None, service=ext.service if ext else None,
+        requested_start=ext.requested_start if ext else None, requested_end=ext.requested_end if ext else None,
+        extra=dict(extra or {}), auth=it.auth, auth_detail=it.auth_detail,
+        reply_to_header=it.reply_to if it.reply_to and it.reply_to != it.sender.strip().lower() else "")
     try:
-        aid = t.store.add_approval(Approval(
-            kind="action", action_proposed=summary, reason=safe_text(decision.reason or why),
-            payload={"proposed": decision.proposed, "sender": it.sender, "thread_id": it.thread_id,
-                     "type": cls.type, "flags": list(ctx.flags),
-                     "message_id": it.id, "subject": subj[:200],
-                     "service": ext.service if ext else None,
-                     "requested_start": ext.requested_start.isoformat() if ext and ext.requested_start else None,
-                     "requested_end": ext.requested_end.isoformat() if ext and ext.requested_end else None,
-                     "client_name": ext.client_name if ext else None, "holding_sent": ctx.holding_sent,
-                     **({"picked_slot": True} if picked is not None else {}), **(extra or {})},
-            input_id=it.id, created_at=t.clock.now()))
+        args = build_ask_args(ctx, decision.proposed, ext, picked, extra)
+    except Exception:  # calendar off / lookup failed: nothing executable, the owner decides
+        args = None
+    try:
+        ap = None
+        if args is not None:
+            o = X.execute(Action(kind=args.kind, origin=ctx.origin, provenance=f"gmail:{it.id}", input_id=ctx.key_id,
+                                 args=args), t, ctx=ctx, reason=why, ask=ask)
+            if o.status == "queued" and o.approval_id:
+                ap = o.approval_id
+        if ap is None:  # nothing executable (complaint, discount, unknown item, no free slot ...)
+            row = AP.create(ctx, None, ask)
+            AP.announce(ctx, row, AP.card_text(t, row))
+            ap = row.id
     except Exception as e:
         audit(t, it, "tool_error", "store.add_approval", str(e), "create approval", ctx.flags)
         ctx.alert(f"Could not record an approval for {ctx.who}: {OT.esc(why)}", "Something failed")
         return ActResult(outcome="failed", detail="approval not stored")
-    audit(t, it, "tool_call", "store.add_approval", f"approval {aid}", why, ctx.flags)
-    # matches approvals._execute: only a known service with no unknown_item/invalid_date flag can auto-run
-    can = (decision.proposed == "confirm_booking" and bool(ext and ext.service and t.config.find_service(ext.service))
-           and not {"unknown_item", "invalid_date"} & set(ctx.flags)) or (
-        decision.proposed == "reschedule" and picked is not None and bool(extra and extra.get("booking_id")))
-    ctx.to_owner(OT.approval_request(t.config, aid, cls.type, it.sender, ext, ctx.flags, why, snippet,
-                                     ctx.holding_note, can, picked is not None), OB.task(aid))
-    r = ctx.owner_res
-    if getattr(r, "status", "") == "sent":  # queued sends have no sid: swipe falls back to focus/ids
-        owner_focus.remember_sid(t.store, getattr(r, "message_id", ""), aid)
     _label(ctx, "backoffice/needs-owner")
-    return ActResult(outcome="asked_owner", approval_id=aid, detail=why)
+    return ActResult(outcome="asked_owner", approval_id=ap, detail=why)
 
 
-def act_holding_reply(ctx: Ctx, subject: str, body: str, check: SelfCheckResult | None = None) -> None:
+def act_holding_reply(ctx: Ctx, subject: str, body: str) -> None:
     """Send the fixed holding email. Never raises; records a code in ctx for the owner message."""
     try:
-        _send(ctx, subject, body, "holding reply (complaint/refund)", reply_type="holding", check=check)
+        _send(ctx, subject, body, "holding reply (complaint/refund)", reply_type="holding")
         ctx.holding_sent, ctx.holding_note = True, "sent"
     except ActionBlocked as b:
         ctx.holding_note = f"failed: {blocked_text(b.reason)}"
@@ -178,6 +219,13 @@ def act_holding_reply(ctx: Ctx, subject: str, body: str, check: SelfCheckResult 
 def act_ignore(ctx: Ctx) -> ActResult:
     _label(ctx, "backoffice/spam")
     return ActResult(outcome="ignored", detail="spam labelled, no reply")
+
+
+def act_blocked(ctx: Ctx, why: str) -> ActResult:
+    """exec-p4 blocklist / no-reply sender: label + mark read, never a reply, holding mail or owner card."""
+    _label(ctx, "backoffice/blocked")
+    _mark_handled(ctx)
+    return ActResult(outcome="ignored", detail=f"blocked sender: {why}")
 
 
 def act_stop(ctx: Ctx) -> ActResult:

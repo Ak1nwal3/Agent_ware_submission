@@ -19,7 +19,7 @@ from backoffice.contracts.llm_steps import Classification, Extraction
 from backoffice.contracts.tools import ActionBlocked
 from backoffice.core import blocked as B
 from backoffice.core import owner_mail
-from backoffice.core.owner_commands import handle_owner_message
+from fakes import owner_cmd as handle_owner_message
 from backoffice.monitor import views
 from backoffice.tools import google_auth, pause_guard
 from backoffice.tools.pause_guard import GuardedCalendar, GuardedDocs, GuardedMail, GuardedSheets, OfflineClient
@@ -70,8 +70,10 @@ def test_b1_continue_for_remaining_recipients_same_approval_sends_only_the_rest(
     first = pend[0].id
     out = "\n".join(owner_say(tb, "yes"))
     assert len(tb.mail.sent) == 10 and "continue" in out
-    rest = [a for a in tb.store.list_approvals("pending") if a.kind == "owner_task"]
-    assert len(rest) == 1 and rest[0].id == first  # exec-p2: the approval stays pending on a stop, no new one
+    from backoffice.core import owner_focus
+    rest = [a for a in owner_focus.pending_sorted(tb.store) if a.kind == "owner_task"]
+    assert len(rest) == 1 and rest[0].id == first  # B2: same approval, claimed ("approved", empty hash), no new one
+    assert tb.store.get_approval(first).decision == "approved" and not tb.store.get_approval(first).executed_hash
     tb.clock._now += timedelta(minutes=61)
     owner_say(tb, "pending")
     owner_say(tb, "continue")

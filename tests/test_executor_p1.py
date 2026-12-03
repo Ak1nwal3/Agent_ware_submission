@@ -1,3 +1,4 @@
+from fakes import as_web_owner
 """exec-p1 acceptance criteria: one Action object, one execute() gate (docs/plans/exec-p1.md)."""
 import re
 from datetime import timedelta
@@ -5,7 +6,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
-from fakes import NOW, booking_item, booking_script, make_toolbox, seed_client
+from fakes import NOW, authorised_ctx, booking_item, booking_script, make_toolbox, seed_client
 from pydantic import ValidationError
 
 from backoffice.contracts.actions import (POLICY, Action, ActionOutcome, BookArgs, EmailCustomersBatchArgs,
@@ -29,8 +30,8 @@ def reply(tb, body=None, to=ADA, rt="clarify", **kw):
 
 
 def run(tb, a, **kw):
-    kw.setdefault("autonomy_decided", True)
-    return X.execute(a, tb, item=booking_item(sender=ADA), **kw)
+    item = booking_item(sender=ADA)
+    return X.execute(a, tb, ctx=authorised_ctx(tb, a, item), **kw)
 
 
 def book_action(tb):
@@ -47,7 +48,9 @@ def test_action_rejects_extra_field_and_kind_mismatch():
         Action(kind="book", origin="email", args=SetPauseArgs(paused=True))
     with pytest.raises(ValidationError):
         Action(kind="set_pause", origin="nowhere", args=SetPauseArgs(paused=True))
-    assert len(POLICY) == 11
+    assert len(POLICY) == 13
+    a = Action(kind="set_pause", origin="owner", provenance="approval:7:edit", args=SetPauseArgs(paused=True))
+    assert a.provenance.kind == "approval_edit" and a.provenance.ref == "7" and '"approval:7:edit"' in a.model_dump_json()
 
 
 def test_origin_refusal_names_origin_and_calls_no_tool():
@@ -92,6 +95,7 @@ def test_app_and_apply_have_zero_matches(rel):
     lambda tb: Action(kind="email_customers_batch", origin="owner", input_id="m1", args=EmailCustomersBatchArgs(
         recipients=[ADA], subject="s", body=f"Hi\n{tb.config.ai_disclosure}")),
 ], ids=["send_reply", "book", "batch"])
+@as_web_owner
 def test_paused_refuses_every_send_kind_and_calls_no_tool(make):
     tb = make_toolbox()
     seed_client(tb.store)
@@ -110,6 +114,7 @@ def test_paused_mailbox_is_refused_and_makes_no_tool_call():
     assert o.status == "refused" and "paused" in o.reasons  # plan criterion 3: every pause_blocked kind
 
 
+@as_web_owner
 def test_resume_and_owner_notify_run_while_paused():
     tb = make_toolbox()
     tb.store.set_paused(True)
@@ -165,11 +170,13 @@ def test_check_reasons_includes_tone_and_all_issues():
 
 
 # ---- 7. autonomy
-def test_kind_not_in_acts_alone_is_queued_unless_autonomy_decided():
+def test_kind_not_in_acts_alone_is_queued_unless_gated_verdict():
     tb = make_toolbox()
     tb.config.autonomy.acts_alone = [k for k in tb.config.autonomy.acts_alone if k != "answer_question"]
     o = X.execute(reply(tb), tb, item=booking_item(sender=ADA))
     assert o.status == "queued" and o.reasons == ["answer_question is not in acts_alone"] and tb.mail.sent == []
+    assert run(tb, reply(tb)).status == "queued", "a gated verdict is re-tested against live acts_alone, not trusted"
+    tb.config.autonomy.acts_alone = [*tb.config.autonomy.acts_alone, "answer_question"]
     assert run(tb, reply(tb)).status == "done"
 
 
@@ -291,6 +298,7 @@ def _apply(tb, approval, draft_id):
                      tb)
 
 
+@as_web_owner
 def test_config_apply_refuses_wrong_draft_id_and_non_pending():
     tb, ap = _pending_draft()
     o = _apply(tb, ap, ap.id + 1)
@@ -301,6 +309,7 @@ def test_config_apply_refuses_wrong_draft_id_and_non_pending():
     assert tb.store.get_config() is None and tb.store.list_config_versions() == []
 
 
+@as_web_owner
 def test_config_apply_valid_draft_saves_and_bumps_version():
     tb, ap = _pending_draft()
     o = _apply(tb, ap, ap.id)

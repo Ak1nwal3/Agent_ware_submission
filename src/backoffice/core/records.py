@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 from backoffice.contracts.actions import Action, CancelArgs, RescheduleArgs, SheetsRowArgs
+from backoffice.contracts.gates import blocked_by
 from backoffice.contracts.db import Booking, Document, Quote, Thread
 from backoffice.contracts.llm_steps import ActResult, Classification, Decision, Extraction, SelfCheckResult
 from backoffice.contracts.tools import ActionBlocked
@@ -71,7 +72,7 @@ def _send_or_result(ctx: A.Ctx, subject: str, body: str, what: str, chk: SelfChe
                     items=()) -> ActResult | None:
     """None = sent. Otherwise the final ActResult (customer mail not sent, owner told)."""
     try:
-        A._send(ctx, subject, body, what, reply_type=reply_type, check=chk, items=items)
+        A._send(ctx, subject, body, what, reply_type=reply_type, items=items)
         return None
     except ActionBlocked as b:
         if is_pause_like(b.reason):
@@ -177,7 +178,7 @@ def _document(ctx: A.Ctx, cls: Classification, ext: Extraction, d: Decision) -> 
         ctx.alert(f"Could not record a {kind} from {ctx.who} in my records. The spreadsheet may have the row.",
                   "Something failed")
         return Out(d, ActResult(outcome="failed", detail="document not stored"))
-    A._label(ctx, f"backoffice/{kind}")
+    A._label(ctx, "backoffice/blocked" if it.source == "email" and blocked_by(it.sender, cfg) else f"backoffice/{kind}")
     A._mark_handled(ctx)  # never replies to the sender, never pays
     return Out(d, ActResult(outcome="acted", detail=f"{kind} logged"))
 
@@ -242,9 +243,11 @@ def _cancel(ctx: A.Ctx, cls: Classification, ext: Extraction, d: Decision) -> Ou
         return _failed_check(d, chk)
     o = X.execute(Action(kind="cancel", origin=ctx.origin, provenance=f"gmail:{it.id}", input_id=ctx.key_id,
                          args=CancelArgs(booking_id=b.id or 0, subject=subject, body=body, to=it.sender,
-                                         thread_id=it.thread_id)), t, ctx=ctx, check=chk, autonomy_decided=True)
+                                         thread_id=it.thread_id)), t, ctx=ctx)
     if (r := o.result.get("act")) is not None:
         return Out(d, r, chk)
+    if o.status in ("refused", "queued") and o.check is not None:  # the executor's own self-check refused it
+        return _failed_check(d, o.check)
     X.unwrap(o)  # calendar hold: the pipeline turns this into an owner ask, approvals into a retry notice
     A._label(ctx, "backoffice/cancel")
     A._mark_handled(ctx)
@@ -285,19 +288,21 @@ def _reschedule(ctx: A.Ctx, cls: Classification, ext: Extraction, d: Decision) -
     chk = _check(ctx, body, items, slot)
     if not chk.passed:
         return _failed_check(d, chk)
-    return Out(d, move_booking(ctx, b, svc, slot, subject, body, ext.client_name, check=chk), chk)
+    return Out(d, move_booking(ctx, b, svc, slot, subject, body, ext.client_name, items=items), chk)
 
 
-def move_booking(ctx: A.Ctx, b: Booking, svc, slot, subject: str, body: str, client_name: str | None,
-                 notify: bool = True, check: SelfCheckResult | None = None) -> ActResult:
-    """Move the calendar event, update the row, confirm by email. Send fails -> move back once, else tell the owner."""
-    t, it, cfg = ctx.tools, ctx.item, ctx.tools.config
-    o = X.execute(Action(kind="reschedule", origin=ctx.origin, provenance=f"gmail:{it.id}", input_id=ctx.key_id,
-                         args=RescheduleArgs(booking_id=b.id or 0, start=slot[0], end=slot[1], subject=subject, body=body,
-                                             to=it.sender, thread_id=it.thread_id)),
-                  t, ctx=ctx, check=check, autonomy_decided=True)
+def run_move(ctx: A.Ctx, args: RescheduleArgs):
+    return X.execute(Action(kind="reschedule", origin=ctx.origin, provenance=f"gmail:{ctx.item.id}", input_id=ctx.key_id,
+                            args=args), ctx.tools, ctx=ctx)
+
+
+def finish_move(ctx: A.Ctx, o, args: RescheduleArgs, b: Booking, notify: bool = True) -> ActResult:
+    """Post-steps of a move the executor ran (also used by approvals)."""
+    cfg, it = ctx.tools.config, ctx.item
     if (r := o.result.get("act")) is not None:
         return r
+    if o.status in ("refused", "queued") and o.check is not None:
+        return ActResult(outcome="failed", detail=A.check_text(o))
     X.unwrap(o)  # calendar hold: nothing was changed, the caller decides
     old = o.result["old"]
     if o.result["stored"]:  # after the send succeeded, so a rolled-back move never reaches the sheet
@@ -305,32 +310,34 @@ def move_booking(ctx: A.Ctx, b: Booking, svc, slot, subject: str, body: str, cli
     A._label(ctx, "backoffice/reschedule")
     A._mark_handled(ctx)
     if notify:
-        ctx.to_owner(OT.reschedule_notice(cfg, it.sender, b.service, old[0], slot))
-    return ActResult(outcome="acted", detail=f"moved {svc.name}")
+        ctx.to_owner(OT.reschedule_notice(cfg, it.sender, b.service, old[0], (args.start, args.end)))
+    return ActResult(outcome="acted", detail=f"moved {b.service}")
 
 
-def execute_reschedule(ctx: A.Ctx, p: dict, sender: str, name: str | None, new_start: datetime | None) -> ActResult:
-    """Owner approved a picked slot (approvals._execute). Re-checks everything; taken since -> None-like failure detail."""
-    t, cfg = ctx.tools, ctx.tools.config
-    bid = p.get("booking_id")
-    b = next((x for x in t.store.list_bookings() if x.id == bid), None) if bid else None
+def move_booking(ctx: A.Ctx, b: Booking, svc, slot, subject: str, body: str, client_name: str | None,
+                 notify: bool = True, items=()) -> ActResult:
+    """Move the calendar event, update the row, confirm by email. Send fails -> move back once, else tell the owner."""
+    it = ctx.item
+    args = RescheduleArgs(booking_id=b.id or 0, start=slot[0], end=slot[1], subject=subject, body=body, to=it.sender,
+                          thread_id=it.thread_id, line_items=[(n, float(p)) for n, p in items])
+    r = finish_move(ctx, run_move(ctx, args), args, b, notify)
+    return r.model_copy(update={"detail": f"moved {svc.name}"}) if r.outcome == "acted" else r
+
+
+def build_reschedule_args(ctx: A.Ctx, booking_id, name: str | None, new_start: datetime | None) -> RescheduleArgs | None:
+    """The move the owner is asked to approve (a slot the customer picked from our offer). None = not movable (exec-p3:
+    fixed at card time, re-validated by the executor at run time)."""
+    t, cfg, it = ctx.tools, ctx.tools.config, ctx.item
+    b = next((x for x in t.store.list_bookings() if x.id == booking_id), None) if booking_id else None
     cl = t.store.get_client(b.client_id) if b else None
-    if b is None or b.status not in ("confirmed", "moved") or not cl or cl.email.strip().lower() != sender.strip().lower():
-        return ActResult(outcome="failed", detail="The booking is no longer available to move.")
+    if b is None or b.status not in ("confirmed", "moved") or not cl or cl.email.strip().lower() != it.sender.strip().lower():
+        return None
     svc = cfg.find_service(b.service)
     if svc is None or not b.calendar_event_id or new_start is None:
-        return ActResult(outcome="failed", detail="This request cannot be moved automatically.")
-    if b.status == "moved" and local(cfg, b.start) == local(cfg, new_start):
-        return ActResult(outcome="acted", detail="Already moved to that time. Nothing was changed.")
-    ext = Extraction(service=svc.name, client_name=name, requested_start=new_start)
-    slot = choose_slot(cfg, t.calendar, ext, t.clock.now())
+        return None
+    slot = choose_slot(cfg, t.calendar, Extraction(service=svc.name, client_name=name, requested_start=new_start), t.clock.now())
     if slot is None:
-        return ActResult(outcome="failed", detail="__taken__")
+        return None
     subject, body, items = render_reschedule_email(cfg, svc, slot[0], slot[1], name)
-    chk = _check(ctx, body, items, slot)
-    if not chk.passed:
-        return ActResult(outcome="failed", detail="blocked by self-check: " + ("; ".join(chk.issues) or "tone"))
-    r = move_booking(ctx, b, svc, slot, subject, body, name, notify=False, check=chk)
-    if r.outcome == "acted":
-        r.detail = f"Moved {svc.name} to {slot[0].strftime('%a %d %b %H:%M')} and emailed them."
-    return r
+    return RescheduleArgs(booking_id=b.id or 0, start=slot[0], end=slot[1], subject=subject, body=body, to=it.sender,
+                          thread_id=it.thread_id, line_items=[(n, float(p)) for n, p in items])

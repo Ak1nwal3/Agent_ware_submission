@@ -14,6 +14,7 @@ from backoffice.contracts.config import BusinessConfig, ConfigDraft, ConfigExtra
 from backoffice.contracts.db import Approval
 from backoffice.contracts.pipeline import InboundItem, Toolbox
 from backoffice.contracts.tools import MediaItem, OwnerInbound
+from backoffice.core import owner_text as OT
 from backoffice.core.audit import audit
 from backoffice.core.executor import notify_owner
 from backoffice.core.owner_buttons import yes_cancel
@@ -258,6 +259,16 @@ def handle_approval_reply(approval_id: int, choice: Literal["1", "2", "3"],
         return OnboardingResult(handled=True)
 
 
+def _stranded(approval: Approval, choice, tools: Toolbox) -> bool:
+    """Approved by the claim step but the config save never finished (crash): no ConfigVersion carries its id."""
+    if approval.decision != "approved" or str(choice).strip() != "1":
+        return False
+    try:
+        return not any(v.approval_id == approval.id for v in tools.store.list_config_versions())
+    except Exception:
+        return False
+
+
 def _load_approval(tools: Toolbox, approval_id: int) -> Approval | None:
     try:
         approval = tools.store.get_approval(int(approval_id))
@@ -305,10 +316,16 @@ def _approval_reply(approval_id: int, choice: Literal["1", "2", "3"], inbound: O
         return OnboardingResult(handled=True, draft_id=successor.id, reply=_send(
             tools, f"Draft {stale} was replaced by draft {live} — reply {live} 1/2/3."))
     number = draft_number(approval)
-    if approval.decision != "pending":
+    resumed = False
+    if _stranded(approval, choice, tools):  # claimed but never applied (crash): "1" resumes it instead of "already approved"
+        audit(tools, item, "config_resumed", "", f"draft {number} was approved but not applied", "owner chose 1 again")
+        resumed = True
+        approval = approval.model_copy(update={"decision": "pending"})  # the checks below see it as open; the executor resumes
+    elif approval.decision != "pending":
         audit(tools, item, "config_ignored", "", f"draft {number} already {approval.decision}",
               "duplicate or stale reply")
-        return OnboardingResult(handled=True, draft_id=approval.id)
+        return OnboardingResult(handled=True, draft_id=approval.id,
+                                reply=_send(tools, OT.already(number, approval.decision)))
 
     newest = pending_draft(tools.store)  # B2: only the newest pending row may execute a choice
     if newest is not None and newest.id != approval.id:
@@ -326,11 +343,17 @@ def _approval_reply(approval_id: int, choice: Literal["1", "2", "3"], inbound: O
 
     if choice == "3":
         try:
-            tools.store.decide_approval(approval.id, "rejected", tools.clock.now())
+            won = tools.store.decide_approval_if_pending(approval.id, "rejected", tools.clock.now())
         except Exception as e:
             audit(tools, item, "config_ignored", "", "reject failed", type(e).__name__, ["broken_data"])
             return OnboardingResult(handled=True,
                                     reply=_send(tools, f"I couldn't reject draft {number}. Nothing was changed."))
+        if not won:  # an apply (or another reply) got there first: say what really happened
+            now_state = getattr(tools.store.get_approval(approval.id), "decision", "decided")
+            audit(tools, item, "config_ignored", "", f"draft {number} already {now_state}", "reject lost the race")
+            return OnboardingResult(handled=True, draft_id=approval.id, reply=_send(
+                tools, f"Draft {number} was already {now_state}, so I did not reject it."
+                       + (" Say \"undo\" to reverse it." if now_state in ("approved", "edited") else "")))
         audit(tools, item, "config_rejected", "store.decide_approval", f"draft {number} rejected",
               "owner chose 3", [])
         return OnboardingResult(handled=True,
@@ -362,6 +385,8 @@ def _approval_reply(approval_id: int, choice: Literal["1", "2", "3"], inbound: O
         return OnboardingResult(handled=True, reply=_send(tools, text), draft_id=approval.id)
 
     outcome = approve(approval, tools)
+    if not outcome.ok and resumed and tools.store.reopen_approval(approval.id, "approved"):  # no step log to resume: run fresh
+        outcome = approve(approval, tools)
     if not outcome.ok:
         audit(tools, item, "config_apply_failed", "config.apply_draft", f"draft {number} not applied",
               outcome.reason, ["broken_data"])

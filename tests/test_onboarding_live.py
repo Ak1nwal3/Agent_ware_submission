@@ -935,7 +935,7 @@ def test_33_double_submit_changed_resubmit_supersedes_text_draft(w):
 
 def _booking_email(w, mail_id):
     live = make_toolbox(booking_script(service="Haircut"), cfg=w.store.get_config(), store=w.store)
-    live.mail.inbox.append(mail_message(id=mail_id, subject="Haircut booking", body="Can I book a haircut tomorrow at 2pm? Ada"))
+    live.mail.inbox.append(mail_message(id=mail_id, sender="ada@customer.example", subject="Haircut booking", body="Can I book a haircut tomorrow at 2pm? Ada"))
     assert poll_once(live) == 1 and len(live.mail.sent) == 1
     assert live.config.ai_disclosure in live.mail.sent[0]["body"]
     return live.mail.sent[0]["body"]
@@ -1133,7 +1133,7 @@ def test_42_signin_page_no_next_reflection_and_no_password_login(w):
 
 def test_44_owner_webhook_path_unchanged_and_twilio_route_closed(w, monkeypatch):
     seen = []
-    monkeypatch.setattr(appmod, "_handle_owner", lambda form, tools: seen.append(form))
+    monkeypatch.setattr(appmod, "_handle_owner", lambda form, tools, proof=None: seen.append(form))
     r = w.hook({"update_id": 3, "message": {"message_id": 1, "from": {"id": OWNER}, "chat": {"id": OWNER, "type": "private"},
                                            "text": "hello there"}})
     assert r.status_code == 200 and len(seen) == 1 and w.store.last_owner_message_at() is not None

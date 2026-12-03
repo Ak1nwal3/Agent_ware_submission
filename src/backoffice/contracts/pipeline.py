@@ -27,6 +27,9 @@ class InboundItem(BaseModel):
     received_at: datetime
     thread_id: str | None = None
     task: Literal["auto", "triage"] = "auto"  # triage = summarise/file/flag, never a booking
+    auth: Literal["pass", "fail", "none"] = "none"  # exec-p4: copied from MailMessage by scheduler/poll.py
+    auth_detail: str = ""
+    reply_to: str = ""
 
 
 # RECIPIENT RULE (rule 3): a customer reply goes to InboundItem.sender (header) or the known Thread's

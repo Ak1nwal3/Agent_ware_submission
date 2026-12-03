@@ -1,3 +1,4 @@
+from fakes import as_web_owner
 """M2 criteria 4-8, 13, 14: approve / edit / reject / pause / resume / stale ids. Fixed grammar only."""
 from datetime import timedelta
 
@@ -5,7 +6,7 @@ import pytest
 from fakes import NOW, booking_item, booking_script, mail_message, make_toolbox, pending_booking_approval
 
 from backoffice.contracts.tools import OwnerInbound
-from backoffice.core.owner_commands import handle_owner_message
+from fakes import owner_cmd as handle_owner_message
 from backoffice.core.pipeline import process_input
 
 
@@ -173,6 +174,7 @@ def test_telegram_empty_update_one_unreadable_alert_and_one_audit_row():
     from backoffice.core import owner_text as OT
     tb = make_toolbox()
     aid = pending_booking_approval(tb)
+    tb.config.trust.owner_telegram_id = 777
     msg = OwnerInbound(from_number="telegram:777", body="", received_at=NOW, message_id="tg:5")
     for _ in range(2):  # replayed update
         handle_owner_message(msg, tb)
@@ -226,7 +228,7 @@ def test_concurrent_double_approve_books_once():  # review B1
 
     def go():
         bar.wait()
-        handle_owner_message(OwnerInbound(from_number="w", body=f"{aid} 1", received_at=NOW), tb)
+        handle_owner_message(OwnerInbound(from_number=tb.config.trust.owner_whatsapp, body=f"{aid} 1", received_at=NOW), tb)
     ts = [threading.Thread(target=go) for _ in range(2)]
     [t.start() for t in ts]
     [t.join() for t in ts]

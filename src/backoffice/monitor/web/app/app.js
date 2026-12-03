@@ -700,7 +700,7 @@
       if (good(res)) { P.hist = res.data.items || []; renderHistory(); } else { toast("Could not load the history."); }
     });
   }
-  var DEC = { approved: ["badge-acted", "check", "Approved"], edited: ["badge-paused", "pencil", "Edited"], rejected: ["badge-failed", "x", "Rejected"] };
+  var DEC = { approved: ["badge-acted", "check", "Approved"], edited: ["badge-paused", "pencil", "Edited"], rejected: ["badge-failed", "x", "Rejected"], superseded: ["badge-paused", "x", "Superseded"] };
   var VIA = { web: "this site", telegram: "Telegram", whatsapp: "WhatsApp" };
   function renderHistory() {
     var ul = one("[data-hist]");
@@ -1080,6 +1080,36 @@
   var AUTONOMY_COLS = [["acts_alone", "Acts alone", "badge-acted", "check", ""],
     ["needs_approval", "Asks me first", "badge-asked", "message", "These always wait for you. If you do not answer, they wait."],
     ["never", "Never", "badge-failed", "ban", "The agent can never do these. This cannot be changed."]];
+  /* Blocklist card: entries come from the server, changes go through the owner-proof executor path. */
+  function blocklistCard() {
+    var sec = section("Blocked senders", "The agent never replies to these. no-reply, do-not-reply, mailer-daemon, postmaster and bounce addresses are always skipped.");
+    var ul = el("ul", "jobs");
+    var inp = el("input"), err = el("p", "muted small");
+    inp.type = "text"; inp.placeholder = "name@example.com or @example.com"; inp.setAttribute("aria-label", "Address or domain to block");
+    var addBtn = el("button", "btn btn-secondary btn-sm", "Block");
+    addBtn.type = "button";
+    function draw(res) {
+      ul.textContent = "";
+      if (!good(res)) { err.textContent = (res && res.data && res.data.message) || "Could not update the list."; return; }
+      err.textContent = "";
+      var bd = res.data, es = bd.entries || [];
+      if (!es.length) { ul.appendChild(el("li", "muted small", "No blocked senders.")); }
+      es.forEach(function (e) {
+        var li = el("li", "lockrow"), rm = el("button", "btn btn-ghost btn-sm", "Remove");
+        rm.type = "button";
+        rm.setAttribute("aria-label", "Remove " + e);
+        rm.addEventListener("click", function () { call("POST", "/api/app/blocklist", { op: "remove", entry: e }).then(draw); });
+        add(li, el("span", "", e), document.createTextNode(" "), rm);
+        ul.appendChild(li);
+      });
+    }
+    addBtn.addEventListener("click", function () {
+      if (inp.value.trim()) { call("POST", "/api/app/blocklist", { op: "add", entry: inp.value.trim() }).then(function (r) { if (good(r)) { inp.value = ""; } draw(r); }); }
+    });
+    add(sec, ul, inp, document.createTextNode(" "), addBtn, err);
+    call("GET", "/api/app/blocklist").then(draw);
+    return sec;
+  }
   function changeLine(host, href, text) {
     var p = el("p", "muted small");
     p.appendChild(document.createTextNode("To change this, use "));
@@ -1165,6 +1195,7 @@
       });
       sec.appendChild(lk);
       host.appendChild(sec);
+      host.appendChild(blocklistCard());
       changeLine(host, d.edit_url || "/onboarding/rules", "the rules page");
     } else if (SETTINGS_SECTION === "autonomy") {
       var w = el("p", "abn abn-warn");

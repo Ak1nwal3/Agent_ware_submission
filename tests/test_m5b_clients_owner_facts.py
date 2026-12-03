@@ -6,7 +6,7 @@ from test_m5_records import (D, FakeService, booked_tb, booking_row, mailitem, n
 
 from backoffice.contracts.llm_steps import OwnerIntent
 from backoffice.contracts.tools import OwnerInbound
-from backoffice.core.owner_commands import handle_owner_message
+from fakes import owner_cmd as handle_owner_message
 from backoffice.store.sqlite import SqliteStore
 from backoffice.tools.sheets import GoogleSheetsClient
 

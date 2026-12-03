@@ -1,6 +1,8 @@
 """exec-p2 review round 3 (R3-B1 email-row orphan alert, R3-N1 overridden-edit reply, R3-N2 per-input resume)."""
 from __future__ import annotations
 
+from fakes import as_web_owner
+
 from datetime import timedelta
 
 import pytest
@@ -50,6 +52,7 @@ def test_r3b1_unread_email_alert_once_and_poll_resumes(monkeypatch):
     assert len(alerts(tb)) == 1 and len(tb.mail.sent) == 1 and _events(tb) == 1
 
 
+@as_web_owner
 def test_r3n1_overridden_edit_owner_sees_edit_not_sent(monkeypatch):
     tb = mk()
     ap = _approved_crash(tb)

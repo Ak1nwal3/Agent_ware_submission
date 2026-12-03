@@ -2,6 +2,8 @@
 re-decided, approval-path orphan alert, capped-input alert, takeover refreshing updated_at, the "!done" filter."""
 from __future__ import annotations
 
+from fakes import as_web_owner, owner_scope
+
 from datetime import datetime, timedelta
 
 import pytest
@@ -109,17 +111,20 @@ def _approved_crash(tb):
 
 def test_b3_approval_crash_after_event_one_alert_then_second_tap_completes(monkeypatch):
     tb = mk()
-    ap = _approved_crash(tb)
+    with owner_scope(tb):
+        ap = _approved_crash(tb)
     resume_as_new_process(monkeypatch, tb)
-    X.sweep_orphans(tb)
+    X.sweep_orphans(tb)  # scheduler path: outside any owner scope
     assert len(alerts(tb)) == 1 and f"approval {ap.id}" in alerts(tb)[0] and "reply 1" in alerts(tb)[0]
     X.sweep_orphans(tb)
     assert len(alerts(tb)) == 1, "a second sweep sends nothing"
     assert tb.store.outbox_list("running"), "the row stays resumable"
-    assert execute_approval(ap, tb).outcome == "acted"
+    with owner_scope(tb):
+        assert execute_approval(ap, tb).outcome == "acted"
     assert len(tb.tool_calls("calendar.create_event")) == 1 and len(tb.mail.sent) == 1 and len(alerts(tb)) == 1
 
 
+@as_web_owner
 def test_b3_second_tap_within_lease_says_try_again_then_completes(monkeypatch):
     tb = mk()
     ap = _approved_crash(tb)
@@ -158,6 +163,7 @@ def test_n1_capped_input_sends_one_owner_alert():
 
 
 # ---------------- R2-N3: reply text
+@as_web_owner
 def test_n3_resume_reply_text_with_and_without_edit(monkeypatch):
     tb = mk()
     ap = _approved_crash(tb)
@@ -167,6 +173,7 @@ def test_n3_resume_reply_text_with_and_without_edit(monkeypatch):
     assert len(tb.mail.sent) == 1 and "Please come at 3." not in tb.mail.sent[0]["body"]
 
 
+@as_web_owner
 def test_resume_reply_text_without_edit(monkeypatch):
     tb = mk()
     ap = _approved_crash(tb)
@@ -174,6 +181,7 @@ def test_resume_reply_text_without_edit(monkeypatch):
     assert execute_approval(ap, tb).detail == "Resumed the interrupted action."
 
 
+@as_web_owner
 def test_approval_resume_refused_by_pause_returns_held_text(monkeypatch):
     tb = mk()
     ap = _approved_crash(tb)

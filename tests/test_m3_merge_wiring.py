@@ -12,7 +12,7 @@ from fakes import (NOW, OWNER, ROOT, booking_item, booking_script, make_app_clie
 from backoffice.contracts.config import ConfigExtraction, ConfigVersion, ServiceDraft
 from backoffice.contracts.llm_steps import OwnerIntent
 from backoffice.contracts.tools import MediaItem, OwnerInbound
-from backoffice.core.owner_commands import handle_owner_message as owner_cmd
+from fakes import owner_cmd as owner_cmd
 from backoffice.core.pipeline import process_input
 from backoffice.onboarding import handle_owner_message as onboard_msg, handle_undo, pending_draft
 from backoffice.onboarding.apply import SETUP_FIELDS

@@ -28,7 +28,7 @@ from backoffice.channels.telegram import TelegramOwnerChannel
 from backoffice.contracts.config import BusinessConfig
 from backoffice.contracts.db import Approval, AuditRow
 from backoffice.contracts.tools import OwnerInbound
-from backoffice.core.owner_commands import handle_owner_message
+from fakes import owner_cmd as handle_owner_message
 from backoffice.monitor import views
 from backoffice.scheduler.poll import poll_once
 from backoffice.tools.google_auth import BASE_SCOPES, SHEETS_SCOPE
@@ -1359,18 +1359,18 @@ def test_decide_is_local_only(monkeypatch, spy):
 
 
 def test_done_not_closed_when_the_approval_cannot_be_closed(monkeypatch):
-    """N5: the action ran but decide_approval failed -> 409 done_not_closed, stays pending."""
+    """N5 (exec-p3): the claim (decide_approval_if_pending) fails BEFORE the run -> 409 not_done, nothing sent, stays pending."""
     w = tw_world(monkeypatch)
     aid = action_approval(w.tb)
 
     def boom(*a, **k):
         raise RuntimeError("db locked")
-    monkeypatch.setattr(w.st, "decide_approval", boom)
+    monkeypatch.setattr(w.st, "decide_approval_if_pending", boom)
     r = decide(w.c, aid, "approve")
     assert r.status_code == 409, (r.status_code, r.text)
-    assert r.json()["error"] == "done_not_closed"
-    assert r.json()["message"] == "The action was done, but the request could not be closed. Do not approve it again."
-    assert len(w.tb.mail.sent) == 1 and w.st.get_approval(aid).decision == "pending"
+    assert r.json()["error"] == "not_done"
+    assert "do not approve it again" not in r.json()["message"].lower()  # nothing ran, so approving again is fine
+    assert w.tb.mail.sent == [] and w.st.get_approval(aid).decision == "pending"
 
 
 def test_refusals_are_audited_without_edit_text(monkeypatch, spy):

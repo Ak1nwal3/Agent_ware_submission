@@ -28,6 +28,18 @@ def _saved_scopes(token_file: str) -> set[str]:
         return set()
 
 
+API_TIMEOUT_SECONDS = 45  # per HTTP request; a hang raises (socket timeout) into the retry-once-then-alert path
+
+
+def build_service(name: str, version: str, creds):
+    """Google API client whose HTTP calls time out instead of hanging forever."""
+    import google_auth_httplib2
+    import httplib2
+    from googleapiclient.discovery import build
+    http = google_auth_httplib2.AuthorizedHttp(creds, http=httplib2.Http(timeout=API_TIMEOUT_SECONDS))
+    return build(name, version, http=http, cache_discovery=False)
+
+
 PROMPT_RECONNECT = "consent"
 PROMPT_CHANGE = "select_account consent"
 
@@ -361,8 +373,7 @@ def _run_signin(owner_email: str | None) -> None:
         if not set(SCOPES) <= set(getattr(creds, "scopes", None) or []):
             _signin_set("partial", message=_MSG_PARTIAL)
             return
-        from googleapiclient.discovery import build
-        svc = build("gmail", "v1", credentials=creds, cache_discovery=False)
+        svc = build_service("gmail", "v1", creds)
         email = str(svc.users().getProfile(userId="me").execute().get("emailAddress") or "").strip().lower()
         if not email:
             raise ValueError("no email")

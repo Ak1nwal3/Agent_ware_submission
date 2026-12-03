@@ -33,7 +33,7 @@ from backoffice.contracts.llm_steps import Classification, Extraction, LineItem,
 from backoffice.contracts.tools import ActionBlocked, CalendarEvent, OwnerInbound
 from backoffice.core import blocked as B
 from backoffice.core.approvals import execute_approval, reject_approval
-from backoffice.core.owner_commands import handle_owner_message
+from fakes import owner_cmd as handle_owner_message
 from backoffice.core.pipeline import process_input
 from backoffice.core.proactive import send_followup
 from backoffice.monitor import google_link, views
@@ -933,7 +933,8 @@ def test_38_loop_guard_uses_new_address(w):
         m["From"], m["To"], m["Subject"] = sender, "x@y.z", "hi " + mid
         m.set_content("hello")
         return {"raw": base64.urlsafe_b64encode(m.as_bytes()).decode().rstrip("="), "threadId": "T",
-                "internalDate": "1700000000000"}
+                "internalDate": "1700000000000",
+                "labelIds": ["SENT"]}
 
     class Users:
         addr = "a@glow.example"
@@ -1355,8 +1356,13 @@ def test_56_calendar_off_booking_asks_owner_then_approve_flow():
     assert tb.mail.sent == [] and not tb.tool_calls("calendar.create_event")
     assert_plain(tb)
     switch(tb, "calendar", True)
-    say(tb, f"{ap.id} 1")
-    assert tb.store.get_approval(ap.id).decision == "approved"
+    say(tb, f"{ap.id} 1")  # exec-p3: the card had nothing executable (args=None), so the first tap issues a FRESH card
+    assert tb.store.get_approval(ap.id).decision == "superseded"
+    assert not tb.tool_calls("calendar.create_event") and tb.mail.sent == []
+    fresh = [a for a in tb.store.list_approvals("pending") if a.supersedes == ap.id]
+    assert len(fresh) == 1
+    say(tb, f"{fresh[0].id} 1")
+    assert tb.store.get_approval(fresh[0].id).decision == "approved"
     assert len(tb.tool_calls("calendar.create_event")) == 1 and len(tb.mail.sent) == 1
     assert tb.config.ai_disclosure in tb.mail.sent[0]["body"]
 

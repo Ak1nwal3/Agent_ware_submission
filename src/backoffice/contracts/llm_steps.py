@@ -20,7 +20,7 @@ Flag = Literal[
     "hidden_text", "impersonation", "broken_data", "injection_attempt", "secret_redacted",
     "non_owner_command", "price_mismatch", "invalid_date", "zero_width_chars",
     "unknown_item", "discount_request", "egress_attempt", "encoding_fallback",
-    "payment_detail_change", "amount_mismatch",
+    "payment_detail_change", "amount_mismatch", "unverified_sender",
 ]
 QuestionTopic = Literal["hours", "address", "services", "prices", "contact"]
 

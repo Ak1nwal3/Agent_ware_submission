@@ -45,6 +45,13 @@ def get_toolbox():
     return _tools
 
 
+def _web_scope(tools):
+    """Proof for a signed-in web action (D1: minted only in this file). Call only inside a route that already passed
+    _authorize; the caller runs execute() inside the returned scope."""
+    from .core import proof as P
+    return P.scope(P.accept(tools, P.mint_proof("web", P.WEB_SUBJECT)))
+
+
 SESSION_COOKIE = "bo_session"
 SESSION_MAX_AGE = 43200
 # App pages. File names come from these tuples, never from the request.
@@ -362,7 +369,8 @@ def _switch(request: Request, paused: bool):
     st = get_store()
     changed = st.is_paused() != paused
     from .core.executor import pause as exec_pause, unwrap
-    unwrap(exec_pause(get_toolbox(), paused, origin="web"))
+    with _web_scope(get_toolbox()):
+        unwrap(exec_pause(get_toolbox(), paused, origin="web"))
     try:
         notice = _notify_owner_pause(get_toolbox(), paused, changed)
     except Exception:
@@ -848,7 +856,8 @@ def _set_pause(paused: bool):
     tools = get_toolbox()
     changed = tools.store.is_paused() != paused
     from .core.executor import pause as exec_pause, unwrap
-    unwrap(exec_pause(tools, paused, origin="web"))
+    with _web_scope(tools):
+        unwrap(exec_pause(tools, paused, origin="web"))
     _audit_web(tools, "web_pause" if paused else "web_resume", "store.set_paused", f"paused={paused}",
                "signed-in web session", subject="pause from this site" if paused else "resume from this site")
     return {"paused": paused, "owner_notice": _notify_owner_pause(tools, paused, changed),
@@ -1016,6 +1025,47 @@ async def api_google_change_account(request: Request):
     return await run_in_threadpool(_google_change_sync, get_toolbox(), body)
 
 
+@app.get("/api/app/blocklist", include_in_schema=False, dependencies=[Depends(require_api_session)])
+@_view_guard
+def api_app_blocklist():
+    return _blocklist_view(get_toolbox())
+
+
+def _blocklist_view(tools):
+    from .onboarding.apply import current_config
+    return {"entries": sorted(current_config(tools).blocklist),
+            "builtin": "no-reply, do-not-reply, mailer-daemon, postmaster, bounce addresses are always skipped"}
+
+
+@app.post("/api/app/blocklist", include_in_schema=False, dependencies=[Depends(require_api_local_session)])
+async def api_app_blocklist_change(request: Request):
+    body = await _json_body(request)
+    return await run_in_threadpool(_blocklist_sync, get_toolbox(), body)
+
+
+@_view_guard
+def _blocklist_sync(tools, body):
+    from pydantic import ValidationError
+
+    from .contracts.actions import Action, BlocklistChangeArgs, Provenance
+    from .core.executor import execute
+    if not isinstance(body, dict):
+        return _err(422, "invalid", "Check the highlighted fields.", {"_": "Send a JSON object."})
+    try:
+        args = BlocklistChangeArgs(op=body.get("op"), entry=body.get("entry"))
+    except ValidationError:
+        return _err(422, "invalid", "Check the highlighted fields.", {"entry": "Use name@example.com or @example.com."})
+    ts = int(tools.clock.now().timestamp() * 1000)
+    with _web_scope(tools):
+        out = execute(Action(kind="blocklist_change", origin="web", provenance=Provenance(kind="web", ref="blocklist"),
+                             input_id=f"web:blocklist:{ts}", args=args), tools, reason="signed-in local web page")
+    if out.status == "refused":
+        return _err(409, "refused", "That is your own address or domain, or the list is full.")
+    if out.status != "done":
+        return _err(500, "failed", "Something went wrong. Try again.")
+    return _blocklist_view(tools)
+
+
 @app.post("/api/app/integrations/{service}/switch", include_in_schema=False,
           dependencies=[Depends(require_api_local_session)])
 async def api_app_service_switch(service: str, request: Request):
@@ -1036,12 +1086,17 @@ def _service_switch_sync(tools, service: str, body):
         return _err(422, "invalid", "Check the highlighted fields.", {"on": "true or false"})
     if on and not google_auth.is_connected():
         return _err(409, "not_connected", "Connect Google first.")
+    from .contracts.actions import Action, Provenance, ServiceSwitchArgs
+    from .core.executor import execute
     st = tools.store
-    key = f"svc_off:{service}"
-    was_off = (st.kv_get(key) or "") == "1"
-    changed = was_off == on
+    with _web_scope(tools):
+        out = execute(Action(kind="service_switch", origin="web", provenance=Provenance(kind="web", ref="service_switch"),
+                             input_id=f"web:service_switch:{service}", args=ServiceSwitchArgs(service=service, on=on)),
+                      tools, reason="signed-in local web page")
+    if out.status != "done":
+        return _err(409, "refused", "That change was not allowed.")
+    changed = bool(out.result.get("changed"))
     if changed:
-        st.kv_set(key, "" if on else "1")
         _audit_web(tools, "web_service_switch", "store.kv_set", f"{service}={'on' if on else 'off'}",
                    "signed-in local web page", subject=f"{service} switch")
     off = views.svc_off_set(tools)
@@ -1101,10 +1156,12 @@ def _decide_sync(tools, aid: int, choice: str, text: str, body_nonce: str = ""):
     if ap.kind == "config_draft":
         refused("use_telegram")
         return _err(409, "use_telegram", "Answer settings drafts on Telegram.")
-    if ap.decision != "pending":
+    partial = ap.kind == "owner_task" and ap.decision == "approved" and not ap.executed_hash  # partly sent batch
+    if ap.decision != "pending" and not partial:
         refused("already_decided")
-        return JSONResponse({"error": "already_decided", "message": "This request was already answered.",
-                             "decision": ap.decision}, status_code=409)
+        return JSONResponse({"error": "already_decided", "decision": ap.decision, "message":
+                             "A newer request replaced this one." if ap.decision == "superseded"
+                             else "This request was already answered."}, status_code=409)
     if choice in ("approve", "edit") and ap.id in views.stale_approval_ids(tools):
         refused("stale_approval")
         from .core.blocked import OWNER_TASK_STALE_TEXT
@@ -1123,19 +1180,61 @@ def _decide_sync(tools, aid: int, choice: str, text: str, body_nonce: str = ""):
     nonce = body_nonce if re.fullmatch(r"[A-Za-z0-9_-]{8,64}", body_nonce or "") else uuid.uuid4().hex
     mid = f"web:{nonce}:decide:{aid}"  # same per-render nonce = same key (double tap); a new render gets a new one
     cmd = {"approve": f"{aid} 1", "edit": f"{aid} 2 {text}", "reject": f"{aid} 3"}[choice]
+    from .core import proof as P
     handle_owner_message(OwnerInbound(message_id=mid, from_number=owner, body=cmd, media=[],
-                                      received_at=tools.clock.now(), replied_to_sid=""), tools)
+                                      received_at=tools.clock.now(), replied_to_sid="",
+                                      proof=P.mint_proof("web", P.WEB_SUBJECT)), tools)
     iid = f"{'telegram' if owner.startswith('telegram:') else 'whatsapp'}:{mid}"
     after = st.get_approval(aid)
     rows = st.audit_rows(iid)
     if any(r.decision == "owner_stale_id" for r in rows):  # lost a race: the other decision ran the action
         return JSONResponse({"error": "already_decided", "message": "This request was already answered.",
                              "decision": after.decision if after is not None else ap.decision}, status_code=409)
+    if after is not None and after.decision == "superseded":  # nothing was sent: a newer card replaced this one
+        new = next((a.id for a in st.list_approvals() if a.supersedes == aid), None)
+        msg = f"Nothing was sent; #{new} replaced it" if new else "Nothing was sent; this request was closed (the service or price changed)"
+        return JSONResponse({"ok": False, "error": "superseded", "id": aid, "decision": "superseded",
+                             "message": msg}, status_code=409)
+    if partial or (ap.kind == "owner_task" and choice == "approve"):
+        from .core import owner_text as OT
+        if any((r.decision or "").startswith("owner_task_stopped") for r in rows):
+            return {"ok": True, "id": aid, "decision": "approved", "message":
+                    "Stopped. The rest were not emailed. Customers already emailed stay emailed."}
+        acted = next((r for r in reversed(rows) if (r.decision or "").startswith("owner_approve:acted")), None)
+        if acted is not None:
+            try:
+                # the audit result is cut at 200 chars, so only the counts come from it; failed addresses come
+                # from the per-recipient outbox rows of this approval (input_id "approval:<id>", status "failed")
+                # full detail is in `decision` ("owner_approve:acted..."/"approval N: ..." capped 1000); fall back to result
+                det = next((x for x in (acted.decision, acted.result) if re.match(r"approval \d+: ", x or "")), acted.result or "")
+                parts = det.split(": ", 1)[-1].split("|", 5)
+                sent, failed, rest, why = parts[:4]
+                # 6th field = blocked recipients skipped (old 4/5-field strings have none); may be cut at 200 chars
+                skipped = [a for a in (parts[5] if len(parts) > 5 else "").split(",") if "@" in a]
+                bad = []
+                for e in st.outbox_for_input(f"approval:{aid}"):
+                    if e.status == "failed":
+                        try:
+                            bad.append(json.loads(e.action_json)["args"]["recipients"][0])
+                        except (ValueError, KeyError, IndexError, TypeError):
+                            pass
+                msg = OT.plan_result(int(sent), int(failed), int(rest), why, bad, skipped)
+            except ValueError:
+                msg = "Done."
+            return {"ok": True, "id": aid, "decision": after.decision if after else "approved",
+                    "message": re.sub(r"[*_]", "", msg)}
+        closed = next((r for r in reversed(rows) if (r.decision or "").startswith("owner_approve:")), None)
+        if partial and closed is not None:
+            detail = ((closed.result or "").split(": ", 1)[-1])[:200]
+            # code matches the state: only a closed batch (executed_hash set) is "closed"; a paused or still-open partial is not
+            code = "paused" if closed.decision == "owner_approve:paused" else "closed" if after is not None and after.executed_hash else "not_done"
+            return _err(409, code, detail or "Not done. It is still waiting for you.")
     if after is not None and after.decision != "pending":
         if any(r.decision == "owner_approve:clarified" for r in rows):
             msg = "The time was taken. The customer was offered new times."
         else:
-            msg = {"approve": "Approved.", "edit": "Your reply was sent.", "reject": "Rejected."}[choice]
+            msg = {"approved": "Approved.", "edited": "Your reply was sent.", "rejected": "Rejected."}.get(
+                after.decision, "Done.")
         return {"ok": True, "id": aid, "decision": after.decision, "message": msg}
     key = None
     for r in reversed(rows):
@@ -1154,6 +1253,8 @@ def _decide_sync(tools, aid: int, choice: str, text: str, body_nonce: str = ""):
         res = key.result or ""
         pre = f"approval {aid}: "
         detail = (res[len(pre):] if res.startswith(pre) else res)[:200]
+        if detail.startswith("error: "):  # raw exception class name from a failed claim
+            detail = "I could not record your decision; nothing was sent. Please try again."
         return _err(409, "not_done", detail or "Not done. It is still waiting for you.")
     if d.endswith((":acted", ":clarified")):  # the action ran but the approval could not be closed
         return _err(409, "done_not_closed",
@@ -1161,10 +1262,10 @@ def _decide_sync(tools, aid: int, choice: str, text: str, body_nonce: str = ""):
     return _err(409, "not_done", "Not done. It is still waiting for you.")
 
 
-def _handle_owner(form: dict, tools) -> None:
+def _handle_owner(form: dict, tools, proof=None) -> None:
     from .core.owner_commands import handle_owner_message
     tools.owner.deliver_queue()
-    handle_owner_message(tools.owner.parse_inbound(form), tools)
+    handle_owner_message(tools.owner.parse_inbound(form).model_copy(update={"proof": proof}), tools)
 
 
 @app.post(WEBHOOK_PATH)
@@ -1187,7 +1288,8 @@ async def twilio_webhook(request: Request, background: BackgroundTasks):
               "ignored", "", "no reply sent", "only the owner number can give commands", ["non_owner_command"])
     else:
         tools.store.set_last_owner_message_at(tools.clock.now())
-        background.add_task(_handle_owner, form, tools)
+        from .core import proof as P
+        background.add_task(_handle_owner, form, tools, P.mint_proof("twilio", form["From"]))
     return Response('<?xml version="1.0" encoding="UTF-8"?><Response></Response>', media_type="text/xml")
 
 
@@ -1211,7 +1313,8 @@ async def telegram_webhook(request: Request, background: BackgroundTasks):
             _link_start(req, frm, tools, background, owner=True)
             return {"ok": True}
         tools.store.set_last_owner_message_at(tools.clock.now())
-        background.add_task(_handle_owner, {"update": raw}, tools)
+        from .core import proof as P
+        background.add_task(_handle_owner, {"update": raw}, tools, P.mint_proof("telegram", frm))
         return {"ok": True}
     _stranger(upd, frm, tools, background)
     return {"ok": True}
