@@ -64,6 +64,7 @@ class DemoMode(BaseModel):
 class BusinessConfig(BaseModel):
     assistant_name: str = "Back-Office Agent"  # placeholder product name, swap here only
     business_name: str
+    business_type: str = ""  # free text, e.g. "Hair and beauty salon"; setup field (owner-approved draft only)
     contact: Contact
     signature: str
     currency: str = "NGN"
@@ -167,7 +168,7 @@ PROTECTED_PATHS = {"trust", "autonomy", "email_rate_limit_per_hour", "demo_mode"
 # timezone and currency stay out on purpose: changing them alters prices and the clock.
 # Single source of truth (moved here from onboarding/apply.py; apply.py and store/config_loader.py import it).
 SETUP_FIELDS = ("services", "hours", "buffer_minutes", "appointment_minutes", "follow_ups",
-                "business_name", "contact", "signature", "reminder_hours_before")
+                "business_name", "business_type", "contact", "signature", "reminder_hours_before")
 assert not set(SETUP_FIELDS) & PROTECTED_PATHS  # a setup field can never be a protected path
 
 
@@ -178,7 +179,8 @@ def unresolved(draft: ConfigDraft) -> list[FieldChange]:
 
 
 def apply_draft(current: BusinessConfig, draft: ConfigDraft) -> BusinessConfig:
-    """Pure merge, called only after the owner approved. Never removes services or days;
+    """Pure merge, called only after the owner approved. Removes a service only for an explicit {"name", "remove": true} item
+    in an approved draft (exact name match; raises ValueError if none would remain). Never removes days;
     skips unresolved and protected changes. Returns a new validated config.
     Raises ValueError unless draft.status == "approved". Malformed values may raise any Exception
     (KeyError/TypeError/ValidationError): the caller must catch and keep the old config."""
@@ -192,8 +194,14 @@ def apply_draft(current: BusinessConfig, draft: ConfigDraft) -> BusinessConfig:
         if ch.path == "services":
             by_name = {s["name"].lower(): s for s in data["services"]}
             for s in ch.value:
-                by_name[str(s["name"]).lower()] = {**by_name.get(str(s["name"]).lower(), {}), **s}
+                key = str(s["name"]).lower()
+                if s.get("remove") is True:  # exact name only, never an alias; already gone = no-op
+                    by_name.pop(key, None)
+                    continue
+                by_name[key] = {**by_name.get(key, {}), **s}
             data["services"] = list(by_name.values())
+            if not data["services"]:
+                raise ValueError("a draft cannot remove every service")
         elif ch.path == "hours":
             data["hours"] = {**data["hours"], **ch.value}  # touched days replaced, others kept
         elif isinstance(data[ch.path], dict) and isinstance(ch.value, dict):

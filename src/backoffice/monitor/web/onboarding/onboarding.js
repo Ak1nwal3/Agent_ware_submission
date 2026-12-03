@@ -86,7 +86,6 @@
 
   /* ---- forms (profile, services, hours, rules) ---- */
   var DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
-  var extraRanges = {};
   var svcTemplate = null;
 
   function input(name) { return main.querySelector('[name="' + name + '"]'); }
@@ -107,7 +106,15 @@
     all("[data-error-for]").some(function (n) { if (n.getAttribute("data-error-for") === key) { found = n; return true; } return false; });
     if (found) { return { slot: found, field: input(key) }; }
     var alt = "";
-    if (parts[0] === "hours" && parts.length > 1) { alt = parts[1] + "-open"; }
+    if (parts[0] === "hours" && parts.length > 1) {
+      var g = groups.filter(function (x) { return x.days.indexOf(parts[1]) >= 0; })[0];
+      var gel = g && g.el;
+      if (gel) {
+        var fld = gel.querySelector('[data-range="' + (parts[2] || "0") + '"][data-field="' + (parts[3] === "close" ? "close" : "open") + '"]') || gel.querySelector("input[data-field]");
+        var sl = gel.nextElementSibling;
+        return { slot: sl && sl.classList.contains("row-err") ? sl : $("form-error"), field: fld, row: gel };
+      }
+    }
     else if (parts[0] === "follow_ups" && parts.length > 1) { alt = parts[1]; }
     if (alt) {
       all("[data-error-for]").some(function (n) { if (n.getAttribute("data-error-for") === alt) { found = n; return true; } return false; });
@@ -153,19 +160,111 @@
     return row;
   }
 
-  function dayUi(row) {
-    var sw = row.querySelector('input[type="checkbox"]');
-    all("[data-open]", row).forEach(function (n) { n.hidden = !sw.checked; });
-    var c = row.querySelector("[data-closed]"); if (c) { c.hidden = sw.checked; }
-    var t = row.querySelector("[data-sw-text]"); if (t) { t.textContent = sw.checked ? "Open" : "Closed"; }
+  /* ---- opening hours: days with identical hours share one row; the payload stays per day ---- */
+  var DAY_LABELS = { mon: "Monday", tue: "Tuesday", wed: "Wednesday", thu: "Thursday", fri: "Friday", sat: "Saturday", sun: "Sunday" };
+  var groups = [];
+
+  function buildGroups(hours) {
+    var by = {}, order = [];
+    groups = [];
+    DAYS.forEach(function (d) {
+      var r = (hours[d] || []).map(function (x) { return { open: x.open || "", close: x.close || "" }; });
+      var key = JSON.stringify(r);
+      if (!by[key]) { by[key] = { days: [], ranges: r, open: r.length > 0 }; order.push(key); }
+      by[key].days.push(d);
+    });
+    order.forEach(function (k) { groups.push(by[k]); });
+    sortGroups();
+  }
+  function sortGroups() {
+    groups = groups.filter(function (g) { return g.days.length; });
+    groups.forEach(function (g) { g.days.sort(function (a, b) { return DAYS.indexOf(a) - DAYS.indexOf(b); }); });
+    groups.sort(function (a, b) { return DAYS.indexOf(a.days[0]) - DAYS.indexOf(b.days[0]); });
+  }
+  function expandGroups() {
+    var hours = {};
+    DAYS.forEach(function (d) { hours[d] = []; });
+    groups.forEach(function (g) {
+      g.days.forEach(function (d) {
+        hours[d] = g.open ? g.ranges.map(function (r) { return { open: r.open.trim(), close: r.close.trim() }; }) : [];
+      });
+    });
+    return hours;
+  }
+  function chipTap(g, d) {
+    if (g.days.indexOf(d) >= 0) {
+      if (g.days.length < 2) { return; }
+      g.days.splice(g.days.indexOf(d), 1);
+      groups.push({ days: [d], ranges: g.ranges.map(function (r) { return { open: r.open, close: r.close }; }), open: g.open });
+    } else {
+      groups.forEach(function (o) { var i = o.days.indexOf(d); if (i >= 0) { o.days.splice(i, 1); } });
+      g.days.push(d);
+    }
+    sortGroups();
+    renderGroups(d);
+  }
+  function renderGroups(focusDay) {
+    var host = $("hours-groups");
+    if (!host) { return; }
+    while (host.firstChild) { host.removeChild(host.firstChild); }
+    var focusEl = null;
+    groups.forEach(function (g, gi) {
+      var row = el("div", "", "hgrp"); g.el = row;
+      var chips = el("div", "", "hchips"); chips.setAttribute("role", "group");
+      chips.setAttribute("aria-label", "Days that share these hours");
+      DAYS.forEach(function (d) {
+        var on = g.days.indexOf(d) >= 0;
+        var c = el("button", DAY_LABELS[d].slice(0, 3), "hchip"); c.type = "button";
+        c.setAttribute("aria-pressed", on ? "true" : "false");
+        c.setAttribute("aria-label", DAY_LABELS[d] + (on ? ", in this row" : ", in another row"));
+        c.addEventListener("click", function () { chipTap(g, d); });
+        if (d === focusDay && on) { focusEl = c; }
+        chips.appendChild(c);
+      });
+      row.appendChild(chips);
+      var sw = el("label", "", "sw"), cb = document.createElement("input");
+      cb.type = "checkbox"; cb.setAttribute("role", "switch"); cb.checked = g.open;
+      cb.setAttribute("aria-label", "Open on " + g.days.map(function (d) { return DAY_LABELS[d]; }).join(", "));
+      var st = el("span", g.open ? "Open" : "Closed");
+      sw.appendChild(cb); sw.appendChild(st); row.appendChild(sw);
+      var rng = el("div", "", "hrange");
+      function paintRanges() {
+        while (rng.firstChild) { rng.removeChild(rng.firstChild); }
+        if (!g.open) { rng.appendChild(el("span", "Closed all day", "closed")); return; }
+        g.ranges.forEach(function (r, ri) {
+          var wrap = el("div", "", "hr");
+          [["open", "opens"], ["close", "closes"]].forEach(function (f, fi) {
+            if (fi) { var to = el("span", "to", "to"); to.setAttribute("aria-hidden", "true"); wrap.appendChild(to); }
+            var box = el("div", "", "in"), inp = document.createElement("input");
+            inp.type = "text"; inp.className = "mono"; inp.maxLength = 5; inp.placeholder = f[0] === "open" ? "09:00" : "17:00";
+            inp.value = r[f[0]]; inp.setAttribute("data-range", String(ri)); inp.setAttribute("data-field", f[0]);
+            inp.setAttribute("aria-label", g.days.map(function (d) { return DAY_LABELS[d]; }).join(", ") + " " + f[1]);
+            inp.addEventListener("input", function () { r[f[0]] = inp.value; });
+            box.appendChild(inp); wrap.appendChild(box);
+          });
+          rng.appendChild(wrap);
+        });
+      }
+      cb.addEventListener("change", function () {
+        g.open = cb.checked;
+        if (g.open && !g.ranges.length) { g.ranges = [{ open: "", close: "" }]; }
+        st.textContent = g.open ? "Open" : "Closed";
+        paintRanges();
+      });
+      paintRanges();
+      row.appendChild(rng);
+      host.appendChild(row);
+      var slot = el("p", "", "err row-err"); slot.setAttribute("role", "alert"); host.appendChild(slot);
+    });
+    if (focusEl) { focusEl.focus(); }
   }
 
   function fill(section, cfg, staged) {
     var s = staged && staged[section] ? staged[section].data : null;
     if (section === "profile") {
-      var p = s || { business_name: cfg.business_name, email: cfg.contact.email, phone: cfg.contact.phone,
+      var p = s || { business_name: cfg.business_name, business_type: cfg.business_type, phone: cfg.contact.phone,
                      address: cfg.contact.address, signature: cfg.signature };
-      ["business_name", "email", "phone", "address", "signature"].forEach(function (k) { setVal(k, p[k]); });
+      ["business_name", "business_type", "phone", "address", "signature"].forEach(function (k) { setVal(k, p[k]); });
       setText('[data-config="timezone"]', cfg.timezone);
       setText('[data-config="currency"]', cfg.currency);
     } else if (section === "services") {
@@ -179,16 +278,8 @@
       list.forEach(function (d) { addServiceRow(d); });
     } else if (section === "hours") {
       var h = s || { hours: cfg.hours, appointment_minutes: cfg.appointment_minutes, buffer_minutes: cfg.buffer_minutes };
-      DAYS.forEach(function (d) {
-        var ranges = (h.hours && h.hours[d]) || [];
-        var row = main.querySelector('.day[data-day="' + d + '"]'); if (!row) { return; }
-        var sw = row.querySelector('input[type="checkbox"]');
-        sw.checked = ranges.length > 0;
-        setVal(d + "-open", ranges.length ? ranges[0].open : "");
-        setVal(d + "-close", ranges.length ? ranges[0].close : "");
-        extraRanges[d] = ranges.slice(1);
-        dayUi(row);
-      });
+      buildGroups(h.hours || {});
+      renderGroups();
       setVal("appointment_minutes", h.appointment_minutes);
       setVal("buffer_minutes", h.buffer_minutes);
     } else if (section === "rules") {
@@ -202,7 +293,7 @@
 
   function collect(section) {
     if (section === "profile") {
-      return { business_name: val("business_name"), email: val("email"), phone: val("phone"),
+      return { business_name: val("business_name"), business_type: val("business_type"), phone: val("phone"),
                address: val("address"), signature: val("signature") };
     }
     if (section === "services") {
@@ -217,12 +308,7 @@
       return { services: out };
     }
     if (section === "hours") {
-      var hours = {};
-      DAYS.forEach(function (d) {
-        var row = main.querySelector('.day[data-day="' + d + '"]');
-        var on = row && row.querySelector('input[type="checkbox"]').checked;
-        hours[d] = on ? [{ open: val(d + "-open"), close: val(d + "-close") }].concat(extraRanges[d] || []) : [];
-      });
+      var hours = expandGroups();
       return { hours: hours, appointment_minutes: toInt(val("appointment_minutes")), buffer_minutes: toInt(val("buffer_minutes")) };
     }
     var chosen = main.querySelector('input[name="max_follow_ups"]:checked');
@@ -248,10 +334,6 @@
         if (next) { next.click(); }
       });
     }
-    all(".day").forEach(function (row) {
-      var sw = row.querySelector('input[type="checkbox"]');
-      if (sw) { sw.addEventListener("change", function () { dayUi(row); }); }
-    });
     var add = $("add-service");
     if (add) {
       add.addEventListener("click", function () {
@@ -468,12 +550,14 @@
   }
   function render(j) {
     var cfg = j.config, st = j.staged || {};
-    var p = st.profile ? st.profile.data : { business_name: cfg.business_name, email: cfg.contact.email, phone: cfg.contact.phone, address: cfg.contact.address, signature: cfg.signature };
-    dl("rv-profile-list", [["Business", p.business_name], ["Email", p.email], ["Phone", p.phone], ["Address", p.address],
+    var p = st.profile ? st.profile.data : { business_name: cfg.business_name, business_type: cfg.business_type, phone: cfg.contact.phone, address: cfg.contact.address, signature: cfg.signature };
+    dl("rv-profile-list", [["Business", p.business_name], ["Business type", p.business_type], ["Google account email", j.google_email || (j.google && j.google.email) || ""], ["Phone", p.phone], ["Address", p.address],
       ["Signature", p.signature], ["Timezone and currency", cfg.timezone + ", " + cfg.currency]]);
     note("profile", !!st.profile);
     var sv = st.services ? st.services.data.services : cfg.services;
-    dl("rv-services-list", sv.map(function (s) { return [s.name, cfg.currency + " " + s.price + " (" + s.duration_min + " min)" + (s.aliases && s.aliases.length ? ", also: " + s.aliases.join(", ") : "")]; }));
+    var svRows = sv.map(function (s) { return [s.name, cfg.currency + " " + s.price + " (" + s.duration_min + " min)" + (s.aliases && s.aliases.length ? ", also: " + s.aliases.join(", ") : "")]; });
+    ((st.services && st.services.data.removed) || []).forEach(function (n) { svRows.push(["Removed: " + n, "Not live until you approve"]); });
+    dl("rv-services-list", svRows);
     note("services", !!st.services);
     var h = st.hours ? st.hours.data : { hours: cfg.hours, appointment_minutes: cfg.appointment_minutes, buffer_minutes: cfg.buffer_minutes };
     var rows = DAYS.map(function (d) {

@@ -669,8 +669,10 @@ def api_onboarding_state():
         google = bool(google_auth.is_connected())
     except Exception:
         google = False
+    from .monitor.views import _google_account
     return {"config": web.config_view(tools), "staged": web.staged_sections(tools), "telegram": tg,
-            "google": {"connected": google}, "submit": web.submit_status(tools)}
+            "google": {"connected": google}, "google_email": _google_account(tools),
+            "submit": web.submit_status(tools)}
 
 
 @app.put("/api/onboarding/{section}", include_in_schema=False, dependencies=[Depends(require_api_session)])
@@ -690,9 +692,18 @@ async def api_onboarding_put(section: str, request: Request):
 
 
 @app.post("/api/onboarding/submit", include_in_schema=False, dependencies=[Depends(require_api_session)])
-def api_onboarding_submit():
+async def api_onboarding_submit(request: Request):
     from .onboarding import web
-    res = web.submit_staged(get_toolbox())
+    body = await _json_body(request)
+    sections = None
+    if body is None or not isinstance(body, dict):
+        return _err(422, "invalid", "Send a JSON object, or no body.")
+    if body.get("sections") is not None:
+        raw = body["sections"]
+        if (not isinstance(raw, list) or not raw or not all(isinstance(x, str) and x in web.SECTIONS for x in raw)):
+            return _err(422, "invalid", "Pick sections from profile, services, hours or rules.")
+        sections = tuple(dict.fromkeys(raw))
+    res = web.submit_staged(get_toolbox(), sections=sections) if sections else web.submit_staged(get_toolbox())
     if res.ok:
         return {"state": "pending", "approval_id": res.approval_id, "changes": res.changes, "delivery": res.delivery}
     msgs = {"no_owner": (409, "telegram_not_connected", "Connect Telegram first."),
