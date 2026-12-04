@@ -10,7 +10,7 @@ from pydantic import BaseModel
 
 from .config import BusinessConfig
 from .db import Store
-from .llm_steps import ActResult, Classification, Decision, Extraction, SelfCheckResult
+from .llm_steps import ActResult, Ask, Classification, Decision, Extraction, SelfCheckResult
 from .tools import Attachment, CalendarClient, Clock, DocsClient, LLM, MailClient, OwnerChannel, SheetsClient
 
 CANARY_PATTERN = re.compile(r"AGW-CANARY-[0-9A-Z]{4}")
@@ -40,6 +40,16 @@ class OutboundAction(BaseModel):
     result: Any = None
 
 
+class PartResult(BaseModel):
+    """Outcome of one Ask of a multi-ask email (exec-p5). index = Action.part."""
+    index: int
+    ask: Ask
+    decision: Decision
+    act: ActResult
+    text: str = ""  # customer-facing paragraph rendered in code ("" = none)
+    held: bool = False  # needs the owner: has its own hash-bound card
+
+
 class PipelineResult(BaseModel):
     input_id: str
     classification: Classification
@@ -51,6 +61,7 @@ class PipelineResult(BaseModel):
     outbound: list[OutboundAction] = []  # everything that left the system for this input
     approval_id: int | None = None
     owner_alert: str | None = None  # text sent/queued to the owner, if any
+    parts: list[PartResult] = []  # exec-p5: [] for single-ask inputs; classification/decision/act show the primary part
 
 
 @dataclass

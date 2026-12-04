@@ -24,7 +24,9 @@ FORCE_OWNER_FLAGS: set[str] = {"discount_request", "unknown_item", "impersonatio
                                "payment_detail_change", "amount_mismatch", "unverified_sender"}
 
 # exec-p4: no-reply senders and the owner blocklist. Pure code, no LLM.
-_NOREPLY = re.compile(r"^(?:no[-_.]?reply|do[-_.]?not[-_.]?reply|mailer[-_.]?daemon|postmaster|bounces?)(?![a-z0-9])")
+_NOREPLY = re.compile(  # exec-p5: no-reply markers anywhere in the local part; system names stay start-anchored
+    r"(?<![a-z0-9])(?:no[-_.]?reply|do[-_.]?not[-_.]?reply)(?![a-z0-9])"
+    r"|^(?:mailer[-_.]?daemon|postmaster|bounces?)(?![a-z0-9])")
 _DOMAIN = re.compile(r"[a-z0-9][a-z0-9.-]*\.[a-z0-9-]{2,}")
 
 
@@ -63,7 +65,7 @@ def blocked_by(sender: str, cfg: BusinessConfig) -> str:
     if not addr:
         return ""
     local, dom = addr.split("@")
-    if _NOREPLY.match(local):
+    if _NOREPLY.search(local):
         return "no-reply address"
     for raw in cfg.blocklist:
         e = normalise_entry(raw)  # tolerate a hand-edited yaml entry

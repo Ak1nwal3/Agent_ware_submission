@@ -6,11 +6,11 @@ import os
 from datetime import timedelta
 
 from backoffice.contracts.actions import Action, DocsAppendArgs
-from backoffice.contracts.llm_steps import OwnerIntent
+from backoffice.contracts.llm_steps import OwnerIntent, OwnerIntents
 from backoffice.contracts.pipeline import InboundItem, Toolbox
 from backoffice.contracts.tools import ActionBlocked
 
-from . import executor as X, owner_mail, owner_text as OT, prompts
+from . import executor as X, owner_bookings, owner_mail, owner_text as OT, prompts
 from .audit import audit
 from .blocked import blocked_text
 from .scheduling import local
@@ -30,6 +30,24 @@ def route(tools: Toolbox, text: str, task_summary: str = "", open_draft: bool = 
         return OwnerIntent.unclear()
 
 
+MAX_INTENTS = 3
+
+
+def route_many(tools: Toolbox, text: str, task_summary: str = "", open_draft: bool = False) -> tuple[list[OwnerIntent], int]:
+    """One LLM call for up to 3 intents in the order the owner said them. Returns (intents, how many were cut off).
+    A missing or unclear list falls back to the single-intent call, so one bad answer is never worse than before."""
+    user = prompts.intent_user(text, task_summary, open_draft, [s.name for s in tools.config.services])
+    try:
+        got = tools.llm.complete(prompts.INTENT_MULTI_SYSTEM, user, OwnerIntents)
+        raw = got.intents if isinstance(got, OwnerIntents) else []
+        good = [i for i in raw if i.confidence >= MIN_CONFIDENCE and i.kind != "unclear"]
+        if good:  # cut = real overflow beyond 3 (told to the owner); unclear leftovers next to a clear intent stay silent
+            return good[:MAX_INTENTS], max(0, len(good) - MAX_INTENTS)
+    except Exception:
+        pass
+    return [route(tools, text, task_summary, open_draft)], 0
+
+
 def _say(tools, text):
     X.notify_owner(tools, text, swallow=True)
 
@@ -41,6 +59,10 @@ def handle(tools: Toolbox, item: InboundItem, intent: OwnerIntent) -> bool:
         return _business_question(tools, item, intent)
     if k in ("add_note", "read_notes", "research"):
         return {"add_note": _add_note, "read_notes": _read_notes, "research": _research}[k](tools, item, intent)
+    if k == "cancel_booking":
+        return owner_bookings.cancel(tools, item, intent)
+    if k == "reschedule_booking":
+        return owner_bookings.reschedule(tools, item, intent)
     if k == "email_customers":
         owner_mail.propose(tools, item, intent.plan)  # a retried message never gets here: the message claim
         return True
@@ -179,9 +201,6 @@ def _research(tools, item, intent) -> bool:
     q = OT.safe_text((intent.text or "").strip())
     if not q:
         return False
-    if tools.docs is None:
-        _say(tools, OT.docs_not_ready())
-        return True
     if tools.store.is_paused():
         _say(tools, OT.research_paused())
         return True
@@ -193,8 +212,9 @@ def _research(tools, item, intent) -> bool:
         _say(tools, OT.research_unavailable())
         return True
     src = "\n".join(f"- {OT.safe_text(s.title)[:100]} {s.url}" for s in res.sources if s.url.startswith("https://"))
-    why = _write(tools, "research", f"{_stamp(tools)} {q[:100]}",
-                 OT.safe_text(res.answer) + (f"\n\nSources:\n{src}" if src else ""))
+    why = ("Google Docs is not connected." if tools.docs is None else  # D10: research works without Docs
+           _write(tools, "research", f"{_stamp(tools)} {q[:100]}",
+                  OT.safe_text(res.answer) + (f"\n\nSources:\n{src}" if src else "")))
     audit(tools, item, "owner_research_saved" if not why else "owner_research_failed", "docs.append", why or "saved", "owner request")
-    _say(tools, OT.research_summary(res.answer) if not why else _fail_text(why))
+    _say(tools, OT.research_summary(res.answer) if not why else OT.research_unsaved(res.answer, why))  # the answer always reaches the chat
     return True

@@ -18,7 +18,7 @@ from .audit import audit
 from .blocked import blocked_text, calendar_hold, is_pause_like, sheets_hold
 from .scheduling import (choose_slot, is_day_only, local, render_answer_email, render_cancel_email,
                          render_offer_question, render_quote_email, render_reschedule_email, render_time_question,
-                         duration_min, in_hours)
+                         duration_min, in_hours, quote_names)
 from . import executor as X
 
 KINDS = {"send_quote", "log_document", "answer_question", "cancel_booking", "reschedule"}
@@ -113,7 +113,7 @@ def _cell(v, n: int = 100):
 # ---------------------------------------------------------------- quote
 def _quote(ctx: A.Ctx, cls: Classification, ext: Extraction, d: Decision) -> Out:
     cfg, t, it = ctx.tools.config, ctx.tools, ctx.item
-    wanted = [(li.name, li.quantity) for li in ext.items] or [(ext.service or "", 1)]
+    wanted = quote_names(cfg, ext) or [("", 1)]
     lines = []
     for n, q in wanted:
         s = cfg.find_service(n)
@@ -126,6 +126,12 @@ def _quote(ctx: A.Ctx, cls: Classification, ext: Extraction, d: Decision) -> Out
         return _failed_check(d, chk)
     if (r := _send_or_result(ctx, subject, body, "Quote", chk, "quote", items)) is not None:
         return Out(d, r, chk)
+    return record_quote(ctx, d, lines, total, chk)
+
+
+def record_quote(ctx: A.Ctx, d: Decision, lines, total: float, chk: SelfCheckResult) -> Out:
+    """After a quote email left (alone, or as a section of one assembled email): label, thread, Quote row, sheet."""
+    t, it = ctx.tools, ctx.item
     A._label(ctx, "backoffice/quote")
     A._mark_handled(ctx)
     now = t.clock.now()

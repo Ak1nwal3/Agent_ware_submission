@@ -26,6 +26,7 @@ class Thread(BaseModel):
     status: Literal["open", "waiting_client", "waiting_owner", "done", "stopped"] = "open"
     follow_ups_sent: int = 0  # rule 7: max 2
     client_said_no: bool = False
+    clarify_count: int = 0  # exec-p5: clarify emails sent on this thread; the 3rd becomes an owner card
     offered_slots: list[datetime] = Field(default_factory=list)  # slots WE offered in the last "taken" reply
     offered_service: str = ""  # config service name the offer was for
     offered_booking_id: int | None = None  # reschedule offer: the booking the offered slots would move

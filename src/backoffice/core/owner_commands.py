@@ -13,11 +13,12 @@ from backoffice.contracts.gates import blocked_by, normalise_entry
 from backoffice.contracts.pipeline import InboundItem, Toolbox
 from backoffice.contracts.tools import OwnerInbound
 
-from . import executor as X, owner_buttons as OB, owner_focus, owner_intent, owner_mail, owner_text as OT
+from . import executor as X, owner_bookings, owner_buttons as OB, owner_focus, owner_intent, owner_mail, owner_text as OT
 from . import proactive, proof as P
 from .approvals import ALREADY, CLOSED, execute_approval, reject_approval, sender_of, unfinished
 from .blocked import OWNER_TASK_STALE_TEXT, STALE_TEXT
 from .audit import audit
+from .safety import inspect_untrusted, redact_secrets
 from .scheduling import local
 
 _APPROVAL = re.compile(r"^\s*#?(\d+)\s+([123])\b\s*(.*)$", re.S)
@@ -35,6 +36,7 @@ _PROFILE = re.compile(r"^[\W_]*(profile|services|my\s+profile|prices)[\W_]*$", r
 _TODAY = re.compile(r"^\s*(today|agenda|what'?s\s+on\s+today|what\s+is\s+on\s+today)\s*[.!?]*\s*$", re.I)
 _SUMMARY = re.compile(r"^\s*summary\s*[.!]?\s*$", re.I)
 _REPORT = re.compile(r"^\s*report\s*[.!]?\s*$", re.I)
+_VOICE_SWITCH = re.compile(r"^\W*(pause|resume)\b[^.!?]{0,40}[.!?]?\W*$", re.I)  # "pause until tomorrow" (voice only)
 _LOCK = threading.Lock()  # one owner command at a time: parallel webhooks must not double-execute
 
 
@@ -69,6 +71,19 @@ def _handle_proved(msg: OwnerInbound, tools: Toolbox) -> None:
         ok = False
         _say(tools, OT.command_failed())
     X.finish_message(tools, msg.message_id, ok)
+
+
+def _transcribe(tools: Toolbox, item: InboundItem, msg: OwnerInbound, log) -> str:
+    """Transcript of one voice note, inspected and redacted like any untrusted text. "" = could not read it (the
+    onboarding path then answers 'unreadable', exactly as before)."""
+    try:
+        raw = tools.llm.transcribe(msg.media[0])
+    except Exception:
+        return ""
+    text, _flags = inspect_untrusted(raw or "")
+    text = redact_secrets(text).strip()
+    log("owner_voice_transcribed", f"{len(text)} chars: {text[:300]}", "transcript is data; routed like typed text")
+    return text
 
 
 def _blocklist(tools: Toolbox, item: InboundItem, verb: str, raw: str, log) -> None:
@@ -156,7 +171,7 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
     tg = (msg.from_number or "").startswith("telegram:")
     chan = "telegram" if tg else "whatsapp"
     iid = f"{chan}:{msg.message_id}" if msg.message_id else f"{chan}:{int(msg.received_at.timestamp() * 1000)}"
-    item = InboundItem(id=iid, source=chan, sender=msg.from_number, subject=text[:120], received_at=now)
+    item = InboundItem(id=iid, source=chan, sender=msg.from_number, subject=text[:120], body_text=text, received_at=now)  # body_text: the owner's own words
 
     def log(decision, result="", reason=""):
         audit(tools, item, decision, "owner.send", result, reason or "owner command")
@@ -178,7 +193,14 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
         except Exception:
             return []
 
-    m = _SWITCH.match(text)
+    voice = False
+    if len(msg.media or []) == 1 and (msg.media[0].content_type or "").lower().startswith("audio/"):
+        voice_text = _transcribe(tools, item, msg, log)  # D7: a voice note is routed like text; the transcript is DATA
+        if voice_text:
+            msg, text, voice = msg.model_copy(update={"body": voice_text, "media": []}), voice_text, True
+            item = item.model_copy(update={"subject": text[:120], "body_text": text})
+
+    m = _SWITCH.match(text) or (_VOICE_SWITCH.match(text) if voice else None)
     if m:
         on = m.group(1).lower() == "pause"
         X.unwrap(X.pause(tools, on, "owner", item))
@@ -192,6 +214,10 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
         _say(tools, OT.blocklist_view(current_config(tools).blocklist))
         return
     bl = None if msg.media else _BLOCKLIST.match(text)
+    if bl and voice:  # rule 14: a transcript never edits the blocklist; only the owner's typed command does
+        log("owner_blocklist", "refused: voice", "blocklist changes must be typed")
+        _say(tools, OT.voice_blocklist_refused())
+        return
     if bl:  # fixed grammar, no LLM: only the owner's own words reach blocklist_change (rule 3)
         _blocklist(tools, item, bl.group(1).lower(), bl.group(2), log)
         return
@@ -299,6 +325,8 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
                 and not (ap.kind == "owner_task" and ap.decision == "approved" and not ap.executed_hash)  # partial batch stays focused
                 and not (choice == "2" and kind == "config_draft")):  # a draft edit is answered by onboarding
             advance(aid)
+        if voice and choice == "1" and kind == "config_draft" and ap is not None and ap.decision == "approved":
+            _say(tools, OT.voice_applied(aid, text))
 
     def apply(aid: int, choice: str, extra: str) -> None:
         ap = st.get_approval(aid)
@@ -436,32 +464,80 @@ def _handle(msg: OwnerInbound, tools: Toolbox) -> None:
         if run(onboarding.handle_owner_message(msg, tools)):  # a draft correction, no router
             return
     open_draft = onboarding.pending_draft(st) is not None
-    intent = owner_intent.route(tools, text, f"{target.kind}: {OT.esc(target.action_proposed, 120)}" if target else "",
-                                open_draft)
-    if intent.kind == "task_reply":
-        act = intent.task_action
-        if target is None and open_draft:  # no task in focus: the answer belongs to the open draft
-            if run(onboarding.handle_owner_message(msg, tools)):
-                return
-            _say(tools, OT.which_task())
-        elif target is None or act is None:
-            _say(tools, OT.which_task())
-        elif act == "edit":
-            decide(target.id, "2", (intent.text or text).strip())
-        else:
-            decide(target.id, "1" if act == "approve" else "3")
+    task_line = f"{target.kind}: {OT.esc(target.action_proposed, 120)}" if target else ""
+    intents, cut = owner_intent.route_many(tools, text, task_line, open_draft)
+
+    onboarded = []  # onboarding sees the owner's message at most once: a second setup intent must not re-merge it
+
+    def onboard() -> bool:
+        if onboarded:
+            return True
+        onboarded.append(1)
+        return run(onboarding.handle_owner_message(msg, tools))
+
+    def run_intent(intent) -> bool:
+        tok = owner_bookings.SIBLINGS.set([i for i in intents if i is not intent])
+        try:
+            return _run_intent(intent)
+        finally:
+            owner_bookings.SIBLINGS.reset(tok)
+
+    def _run_intent(intent) -> bool:
+        """One routed intent -> its handler. False = nothing handled it (the caller says so)."""
+        if intent.kind == "task_reply":
+            act = intent.task_action
+            if target is None and open_draft:  # no task in focus: the answer belongs to the open draft
+                if onboard():
+                    return True
+                _say(tools, OT.which_task())
+            elif target is None or act is None:
+                _say(tools, OT.which_task())
+            elif act == "edit":
+                decide(target.id, "2", (intent.text or text).strip())
+            else:
+                decide(target.id, "1" if act == "approve" else "3")
+            return True
+        if intent.kind == "approve_or_reject":
+            ap, why = owner_bookings.resolve_card(tools, intent, item.body_text)
+            if ap is None:
+                _say(tools, why)
+            elif intent.task_action not in ("approve", "reject"):
+                _say(tools, OT.which_task())
+            else:
+                decide(ap.id, "1" if intent.task_action == "approve" else "3")
+            return True
+        if open_draft and intent.kind in ("setup_change", "chat", "unclear"):  # a bare answer to the draft's question
+            if onboard():
+                return True
+        elif intent.kind == "setup_change":
+            if onboard():  # the router never rewrites the owner's text
+                return True
+        elif intent.kind == "chat":
+            log("owner_greeting", "greeting shown", "owner chat")
+            _say(tools, OT.greeting(tools.config, len(pending())), menu())
+            return True
+        elif intent.kind != "unclear" and owner_intent.handle(tools, item, intent):
+            return True
+        return False
+
+    if len(intents) == 1 and not cut:
+        if not run_intent(intents[0]):
+            log("owner_help", "unrecognised", "no handler matched")
+            _say(tools, OT.intent_unclear(text))
         return
-    if open_draft and intent.kind in ("setup_change", "chat", "unclear"):  # a bare answer to the draft's question
-        if run(onboarding.handle_owner_message(msg, tools)):
-            return
-    elif intent.kind == "setup_change":
-        if run(onboarding.handle_owner_message(msg, tools)):  # the router never rewrites the owner's text
-            return
-    elif intent.kind == "chat":
-        log("owner_greeting", "greeting shown", "owner chat")
-        _say(tools, OT.greeting(tools.config, len(pending())), menu())
-        return
-    elif intent.kind != "unclear" and owner_intent.handle(tools, item, intent):
-        return
-    log("owner_help", "unrecognised", "no handler matched")
-    _say(tools, OT.intent_unclear(text))
+    with X.collect_replies() as parts:  # several requests: each runs in order under the same accepted proof; ONE reply
+        for n, it in enumerate(intents, 1):
+            try:
+                with X.intent_part(n - 1):
+                    done = run_intent(it)
+            except Exception:
+                parts.append(f"{OT.NO} Part {n} ({it.kind}) failed. Nothing was changed by it.")
+                audit(tools, item, "owner_intent_failed", "", f"part {n}: {it.kind}", "the other parts still ran")
+                continue
+            if not done:
+                parts.append(f"{OT.INFO} I did not understand part {n}.")
+        if cut:
+            parts.append(f"{OT.INFO} I did not do {cut} more request(s) (too many at once). Please send them again.")
+    log("owner_multi_intent", f"{len(intents)} intent(s), {cut} cut", "owner chat")
+    if parts:
+        _say(tools, "\n\n".join(parts))

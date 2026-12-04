@@ -11,6 +11,8 @@ import hashlib
 import json
 import os
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from email.utils import parseaddr
@@ -62,6 +64,7 @@ class AskInfo:
     auth: str = "none"  # exec-p4: Gmail's verdict on the From header, shown on the card
     auth_detail: str = ""
     reply_to_header: str = ""  # Reply-To address when it differs from the sender; display only
+    part: int = 0  # exec-p5: Ask index this card holds (ApprovedAction.part)
 
 
 @dataclass
@@ -84,6 +87,7 @@ class Ctx:
     approval_id: int | None = None
     # exec-p4: the owner proof of the command this Ctx was built under (None outside any command = no authority)
     proof: OwnerProof | None = field(default_factory=proof_mod.current)
+    part: int = 0  # exec-p5: Ask index of the action being run (Action.part); 0 outside a multi-ask input
 
     @property
     def key_id(self) -> str:
@@ -171,9 +175,41 @@ def question_verdict(reason: str, action: str = "clarify") -> Decision:
     return Decision(action=action, proposed="clarify" if action == "clarify" else "none", reason=reason)
 
 
+_INTENT_PART: ContextVar[int] = ContextVar("owner_intent_part", default=0)
+
+
+@contextmanager
+def intent_part(i: int):
+    """exec-p5: while active, every owner-origin Action built with part 0 runs as part i, so the side effects of the
+    i-th intent of ONE owner message never share an outbox key with the first (same message id, same note heading)."""
+    tok = _INTENT_PART.set(i)
+    try:
+        yield
+    finally:
+        _INTENT_PART.reset(tok)
+
+
+_COLLECT: ContextVar[list | None] = ContextVar("owner_reply_collect", default=None)
+
+
+@contextmanager
+def collect_replies():
+    """exec-p5: while active, plain owner replies (no buttons) are gathered into one list instead of sent one by one, so a
+    multi-intent message gets ONE combined reply. Cards with buttons and alerts still go out at once."""
+    out: list[str] = []
+    tok = _COLLECT.set(out)
+    try:
+        yield out
+    finally:
+        _COLLECT.reset(tok)
+
+
 def notify_owner(tools: Toolbox, text: str, buttons=None, *, item: InboundItem | None = None, ctx: Ctx | None = None,
                  origin: str = "owner", purpose: str = "reply", reason: str = "owner alert",
                  swallow: bool = False) -> Any:
+    if buttons is None and purpose == "reply" and (c := _COLLECT.get()) is not None:
+        c.append(text)
+        return None
     """Send to the owner through execute(owner_notify). Returns the SendResult; raises unless swallow."""
     o = execute(Action(kind="owner_notify", origin=origin, input_id=item.id if item else "",
                        args=OwnerNotifyArgs(purpose=purpose, text=text, buttons=buttons)),
@@ -251,6 +287,8 @@ def _key(action: Action) -> str:
         ident = [a.op, a.draft_id, a.version_id]
     if action.origin == "scheduler" and not (k == "owner_notify" and a.purpose != "report"):
         ident = []
+    if action.part:  # exec-p5: part 0 leaves every existing key byte-identical
+        ident = [*ident, "part", action.part]
     return _sha([action.origin, action.input_id, k, ident])
 
 
@@ -704,7 +742,7 @@ def _h_config(h: _H) -> ActionOutcome:
             source = f"draft:{approval.id}"
         else:
             data = dict(before)  # protected fields stay as they are now (rule 14)
-            data.update({f: last.before[f] for f in SETUP_FIELDS if f in last.before})
+            data.update({f: last.before[f] for f in SETUP_FIELDS if f in last.before and f != "blocklist"})  # blocklist: current
             new = BusinessConfig.model_validate(data)
             source = f"undo:{last.id if last.id is not None else 0}"
         h.step("save_config", False, lambda: t.store.save_config(new))
@@ -926,6 +964,13 @@ def _body(hx: _H, row: OutboxEntry | None) -> ActionOutcome:
     check = None
     if pol.checks and not sent:
         ca = _check_args(action, it)
+        if (kind == "send_reply" and action.origin == "owner" and action.provenance.kind == "approval_edit"
+                and hx.ctx.approval_id is not None and proof_mod.check(tools, hx.ctx.proof) is None and _approved(hx)):
+            ca = {**ca, "skip_tone": True}  # D8: the owner's own wording skips ONLY the tone check; every other check runs
+        if kind == "reschedule" and ca.get("own_event_id") is None:  # the event being moved is not a clash
+            mb = tools.store.get_booking(action.args.booking_id)
+            if mb is not None and mb.calendar_event_id:
+                ca = {**ca, "own_event_id": mb.calendar_event_id}
         if resumed:  # same body that passed tone before step one (no new LLM call); our own event is not a clash
             ca = {**ca, "own_event_id": _own_event(row, action, tools), "skip_tone": True}
         check = run_self_check(it, tools, flags=hx.ctx.flags, **ca)
@@ -1010,6 +1055,8 @@ def execute(action: Action, tools: Toolbox, *, ctx: Ctx | None = None, item: Inb
     stays `running` and the next process resumes it). Autonomy comes only from ctx.verdict (re-tested against live
     acts_alone) or ctx.approval_id (verified against the stored approval); the self-check is always computed here.
     A side effect without authority is queued AS an approval (outcome.approval_id), shown to the owner."""
+    if not action.part and action.origin in ("owner", "web", "onboarding") and (p := _INTENT_PART.get()):
+        action = action.model_copy(update={"part": p})
     pol, kind = POLICY[action.kind], action.kind
     it = ctx.item if ctx is not None else item or InboundItem(
         id=action.input_id or f"{action.origin}:{kind}", source="tool_output", subject=kind,

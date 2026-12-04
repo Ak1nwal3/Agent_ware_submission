@@ -23,7 +23,7 @@ from .scheduling import choose_slot, clean_name, local, render_booking_email, re
 def _send(ctx: Ctx, subject: str, body: str, reason: str, *, reply_type: str = "answer", items=(), slot=None) -> Any:
     it = ctx.item  # recipient is ALWAYS the header sender (rule 3)
     o = X.execute(Action(kind="send_reply", origin=ctx.origin, provenance=f"gmail:{it.id}", input_id=ctx.key_id,
-                         args=SendReplyArgs(reply_type=reply_type, to=it.sender, subject=subject, body=body,
+                         part=ctx.part, args=SendReplyArgs(reply_type=reply_type, to=it.sender, subject=subject, body=body,
                                             thread_id=it.thread_id, line_items=list(items), slot=slot)),
                   ctx.tools, ctx=ctx, reason=reason)
     return X.unwrap(o).result.get("message_id")
@@ -44,8 +44,8 @@ def _mark_handled(ctx: Ctx) -> None:
 
 def run_book(ctx: Ctx, args: BookArgs):
     it = ctx.item
-    return X.execute(Action(kind="book", origin=ctx.origin, provenance=f"gmail:{it.id}", input_id=ctx.key_id, args=args),
-                     ctx.tools, ctx=ctx)
+    return X.execute(Action(kind="book", origin=ctx.origin, provenance=f"gmail:{it.id}", input_id=ctx.key_id,
+                            part=ctx.part, args=args), ctx.tools, ctx=ctx)
 
 
 def check_text(o) -> str:
@@ -180,7 +180,7 @@ def act_ask_owner(ctx: Ctx, decision: Decision, cls: Classification, ext: Extrac
         holding_sent=ctx.holding_sent, picked_slot=picked is not None, message_id=it.id, subject=subj[:200],
         client_name=ext.client_name if ext else None, service=ext.service if ext else None,
         requested_start=ext.requested_start if ext else None, requested_end=ext.requested_end if ext else None,
-        extra=dict(extra or {}), auth=it.auth, auth_detail=it.auth_detail,
+        extra=dict(extra or {}), part=ctx.part, auth=it.auth, auth_detail=it.auth_detail,
         reply_to_header=it.reply_to if it.reply_to and it.reply_to != it.sender.strip().lower() else "")
     try:
         args = build_ask_args(ctx, decision.proposed, ext, picked, extra)
@@ -190,7 +190,7 @@ def act_ask_owner(ctx: Ctx, decision: Decision, cls: Classification, ext: Extrac
         ap = None
         if args is not None:
             o = X.execute(Action(kind=args.kind, origin=ctx.origin, provenance=f"gmail:{it.id}", input_id=ctx.key_id,
-                                 args=args), t, ctx=ctx, reason=why, ask=ask)
+                                 part=ctx.part, args=args), t, ctx=ctx, reason=why, ask=ask)
             if o.status == "queued" and o.approval_id:
                 ap = o.approval_id
         if ap is None:  # nothing executable (complaint, discount, unknown item, no free slot ...)

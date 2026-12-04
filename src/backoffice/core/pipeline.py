@@ -17,8 +17,9 @@ from .blocked import blocked_text, calendar_hold
 from .classify import classify_and_extract
 from .decide import decide
 from .safety import inspect_untrusted, redact_secrets
+from . import multi as M
 from .scheduling import (choose_slot, is_day_only, local, render_booking_email, render_clarify_email,
-                         render_holding_email, render_offer_question)
+                         render_holding_email, render_offer_question, time_slots)
 from .executor import question_verdict, resume_unfinished, run_self_check
 
 
@@ -94,7 +95,7 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
             pass
     ctx.client_id = client_id
 
-    cls, ext = classify_and_extract(item, clean, tools, subj, history, atext, images)
+    cls, ext = classify_and_extract(item, clean, tools, subj, history, atext, images, client_id, flags)
     audit(tools, item, f"classified:{cls.type}", "", f"confidence {cls.confidence:.2f}", cls.reason or "classifier", flags)
     if blocked:  # exec-p4: no-reply / owner blocklist. Only an invoice or receipt may still be logged (never a reply)
         audit(tools, item, "blocked_sender", "", f"domain {item.sender.rsplit('@', 1)[-1][:80]}", blocked, flags)
@@ -112,7 +113,29 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
     if not ext.service and th0 is not None and th0.offered_slots and th0.offered_service:
         ext = ext.model_copy(update={"service": th0.offered_service})  # our stored value, not the email's
 
+    any_pick = multi_fell = False
+    if item.task != "triage" and not blocked and M.is_multi(ext):
+        cls = M.whole_hold_cls(cls, ext)  # a complaint/refund in any ask: the whole email takes the holding path below
+        if cls.type not in ("complaint", "refund") and (multi := M.run(ctx, item, tools, cls, ext, flags, th0, clean, subj,
+                                                                         client_id)) is not None:
+            return multi
+        multi_fell = cls.type not in ("complaint", "refund")  # several asks that cannot be split: never decide on one only
+    elif len(ext.asks) == 1:  # one ask: today's path with the top-level fields, plus the two Ask-only facts
+        if ext.asks[0].accepts_any_offered and ext.requested_start is None:
+            ext, any_pick = M.resolve_any(tools, th0, ext)
     decision = decide(cls, ext, flags, tools, item)
+    if multi_fell and decision.action != "ask_owner":  # B2: the other asks would be dropped silently
+        why = "several requests in one email that I could not handle separately"
+        decision = Decision(action="ask_owner", proposed="none", reason=why, needs_owner_because=why, flags=decision.flags)
+    if (len(ext.asks) == 1 and decision.action == "act" and decision.proposed == "confirm_booking"
+            and M.party(ext.asks[0].party_size) > 1):
+        why = f"booking for {M.party(ext.asks[0].party_size)} people"
+        decision = Decision(action="ask_owner", proposed="confirm_booking", reason=why, needs_owner_because=why,
+                            flags=decision.flags)
+    if (decision.action == "clarify" and item.task != "triage" and th0 is not None and th0.clarify_count >= 2
+            and not _counted(tools, item)):  # a replay of the 2nd clarify is not a 3rd
+        why = "can't pin down a time after 2 tries"  # rule 7 spirit: at most 2 clarify emails, then the owner decides
+        decision = Decision(action="ask_owner", proposed="none", reason=why, needs_owner_because=why, flags=decision.flags)
     if blocked and not (decision.action == "act" and decision.proposed == "log_document"):
         return _blocked(ctx, item, tools, cls, ext, blocked, flags)  # no card, no reply for anything but a logged document
     pend = _pending_for_thread(item, tools) if item.task != "triage" else None
@@ -162,7 +185,7 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
                     decision = Decision(action="clarify", proposed="clarify", reason="no free slot",
                                         clarifying_question="Sorry, we have no free slot that day. Which other day suits you?",
                                         flags=decision.flags)
-                elif _is_pick(item, tools, svc, ext, slot):
+                elif not any_pick and _is_pick(item, tools, svc, ext, slot):
                     picked, why = slot[0], "customer picked an offered slot"
                     audit(tools, item, "slot_pick_matched", "", slot[0].isoformat(), why, flags)
                     bid = th0.offered_booking_id if th0 else None  # the offer was for moving this booking
@@ -182,6 +205,16 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
             subject = body = ""
             items = []
     ctx.verdict = decision
+    time_offer = False
+    if decision.action == "clarify" and decision.reason == "time missing or outside hours" and not offer and ext.requested_start:
+        try:  # the time question's slots are remembered, so "anytime" can pick one later (exec-p5)
+            svc = svc or cfg.find_service(ext.service or "")
+            s0 = local(cfg, ext.requested_start)
+            offer = time_slots(cfg, tools.calendar, svc, s0.replace(hour=0, minute=0, second=0, microsecond=0)
+                               if is_day_only(cfg, ext.requested_start) else s0, tools.clock.now()) if svc else []
+            time_offer = bool(offer)
+        except Exception:
+            offer = []
     if decision.action == "clarify":
         q = redact_secrets(decision.clarifying_question or "Could you tell us more about what you need?")
         subject = "Re: " + (subj[:100] or "your message")
@@ -225,7 +258,12 @@ def _run(item: InboundItem, tools: Toolbox) -> PipelineResult:
             th.client_id, th.type, th.last_activity = client_id or th.client_id, cls.type, tools.clock.now()
             th.offered_slots, th.offered_service = (offer, svc.name) if result.outcome == "clarified" and offer and svc else ([], "")
             th.offered_booking_id = offered_booking if th.offered_slots else None
+            _offer_kind(tools, item, "time" if time_offer else "taken", bool(th.offered_slots))
+            if result.outcome == "clarified" and _count_once(tools, item):
+                th.clarify_count += 1
             th.status = {"acted": "done", "clarified": "waiting_client", "asked_owner": "waiting_owner"}.get(result.outcome, th.status)
+            if th.status == "done":
+                th.clarify_count = 0  # a finished conversation starts the 2-clarify allowance afresh
             tools.store.upsert_thread(th)
         except Exception:
             pass
@@ -323,6 +361,35 @@ def _pending_for_thread(item: InboundItem, tools: Toolbox) -> int | None:
     return None
 
 
+def _offer_kind(tools: Toolbox, item: InboundItem, kind: str, offered: bool) -> None:
+    """Who made the stored offer. A time-question offer is free slots we computed: a reply that picks one books alone
+    (as before exec-p5). Only the "that time is taken" offer keeps the owner pick check."""
+    try:
+        tools.store.kv_set(f"offer_kind:{item.thread_id}", kind if offered else "")
+    except Exception:
+        pass
+
+
+def _counted(tools: Toolbox, item: InboundItem) -> bool:
+    """This input already sent (and counted) its clarify."""
+    try:
+        return bool(tools.store.kv_get(f"clarify_counted:{item.id}"))
+    except Exception:
+        return False
+
+
+def _count_once(tools: Toolbox, item: InboundItem) -> bool:
+    """clarify_count counts clarify emails actually sent; a replayed input does not count twice."""
+    try:
+        k = f"clarify_counted:{item.id}"
+        if tools.store.kv_get(k):
+            return False
+        tools.store.kv_set(k, "1")
+    except Exception:
+        pass
+    return True
+
+
 def _is_pick(item: InboundItem, tools: Toolbox, svc, ext: Extraction, slot) -> bool:
     """The offer lives in OUR Thread row (rule 3): the email only supplies a time we compare with it."""
     cfg = tools.config
@@ -334,6 +401,11 @@ def _is_pick(item: InboundItem, tools: Toolbox, svc, ext: Extraction, slot) -> b
         return False
     if th is None or not th.offered_slots or not th.offered_service:
         return False
+    try:
+        if tools.store.kv_get(f"offer_kind:{item.thread_id}") == "time":
+            return False
+    except Exception:
+        pass
     osvc = cfg.find_service(th.offered_service)
     if osvc is None or osvc.name != svc.name:
         return False

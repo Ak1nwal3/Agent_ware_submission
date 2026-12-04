@@ -3,7 +3,7 @@ There is deliberately NO delete method on MailClient and NO generic HTTP/egress 
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Literal, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Literal, Protocol, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -165,11 +165,23 @@ class DocsClient(Protocol):
     def read_recent(self, doc_id: str, n: int = 5) -> list[str]: ...  # last n entries, oldest first
 
 
+class ReadTool(BaseModel):
+    """A read-only function the model may call while filling a schema (exec-p5). Fixed registry built in code."""
+    model_config = ConfigDict(frozen=True)
+    name: str = Field(pattern=r"^[a-z_]{1,40}$")
+    description: str
+    params_schema: dict[str, Any]  # JSON schema of the arguments; an empty object schema for none
+
+
 class LLM(Protocol):
     """Model names come from env vars inside the implementation."""
     def complete(self, system: str, user: str, schema: type[T], images: list[MediaItem] | None = None) -> T: ...
     # complete() returns schema.unclear() when the model output is invalid and the schema has one;
     # otherwise raises LLMInvalidOutput. Callers must never act on an exception path.
+    def complete_with_tools(self, system: str, user: str, schema: type[T], tools: list[ReadTool],
+                            run_tool: Callable[[str, dict[str, Any]], str], max_calls: int = 4) -> T: ...
+    # exec-p5. Same unclear/raise contract as complete(). Over max_calls, an unknown tool, a raising run_tool or invalid
+    # output -> schema.unclear(). run_tool returns a STRING that code already wrapped as data (rule 3).
     def transcribe(self, audio: MediaItem) -> str: ...
     def research(self, question: str) -> "ResearchResult": ...  # web search; raises on failure; owner-only
 

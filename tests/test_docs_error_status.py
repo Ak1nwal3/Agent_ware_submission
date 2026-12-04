@@ -67,7 +67,7 @@ def test_append_http_error_becomes_docs_api_error_with_status(status, msg, gs):
         GoogleDocsClient(svc).append("D1", "h", f"body {SENTINEL}")
     e = ei.value
     assert e.status == status and msg in e.reason and str(e) == f"HTTP {status}: {e.reason}"
-    assert SENTINEL not in str(e) and len(svc.log) == 2  # retried once
+    assert SENTINEL not in str(e) and len(svc.log) == 1  # writes are not retried
 
 
 def test_read_recent_and_create_doc_converted():

@@ -44,6 +44,20 @@ class LineItem(BaseModel):
     quoted_price: float | None = None  # what the sender claims; never trusted
 
 
+class Ask(BaseModel):
+    """One request inside a customer email (exec-p5). DATA from untrusted text (rule 3). No maxItems/ge/le here:
+    OpenAI strict schemas reject them, so code clamps (party_size 1..20, asks[:3])."""
+    type: EmailType = "unclear"
+    service: str | None = None
+    items: list[LineItem] = []
+    requested_start: datetime | None = None
+    requested_end: datetime | None = None
+    accepts_any_offered: bool = False  # "anytime"; only honoured when the thread has offered_slots
+    party_size: int = 1  # people the booking is for, sender included
+    question_topics: list[QuestionTopic] = []
+    summary: str = ""  # one neutral sentence for the owner card; secrets redacted
+
+
 class Extraction(BaseModel):
     """All fields are DATA from untrusted text. client_email is NEVER a recipient: replies go to
     InboundItem.sender (header) or a known Thread's client (rule 3)."""
@@ -66,6 +80,8 @@ class Extraction(BaseModel):
     deadlines: list[str] = []
     issues: list[str] = []  # contradictions, bad rows, invalid dates
     flags: list[Flag] = []
+    asks: list[Ask] = []  # [] or 1 = single request (today's path); 2+ = multi-ask, code keeps asks[:3]
+    more_requests: bool = False  # a 4th+ request was seen: held for the owner
 
     @classmethod
     def unclear(cls, reason: str = "invalid or missing LLM output") -> "Extraction":
@@ -129,7 +145,8 @@ class EmailCustomersPlan(BaseModel):
 class OwnerIntent(BaseModel):
     """Router for owner free text. Selects a handler only; carries text, never recipients, prices or config."""
     kind: Literal["task_reply", "setup_change", "email_customers", "add_note", "research",
-                  "business_question", "read_notes", "chat", "unclear"] = "unclear"
+                  "business_question", "read_notes", "chat", "unclear",
+                  "cancel_booking", "reschedule_booking", "approve_or_reject"] = "unclear"  # last three: exec-p5
     confidence: float = Field(0.0, ge=0, le=1)
     text: str = ""  # note text / research question / edit text
     query: BusinessQuery | None = None
@@ -138,10 +155,23 @@ class OwnerIntent(BaseModel):
     day: Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"] | None = None  # query=hours: None = all days
     plan: EmailCustomersPlan | None = None
     task_action: Literal["approve", "reject", "edit"] | None = None
+    # exec-p5: lookup keys only; code resolves them against upcoming bookings / pending approvals (client reuses `client`)
+    booking_id: int | None = None
+    new_start: datetime | None = None  # reschedule_booking: naive local time, code localises
+    approval_id: int | None = None
 
     @classmethod
     def unclear(cls, reason: str = "invalid or missing LLM output") -> "OwnerIntent":
         return cls(kind="unclear", confidence=0.0)
+
+
+class OwnerIntents(BaseModel):
+    """What owner_intent.route asks the model for (exec-p5). Code keeps the first 3."""
+    intents: list[OwnerIntent] = []
+
+    @classmethod
+    def unclear(cls, reason: str = "invalid or missing LLM output") -> "OwnerIntents":
+        return cls(intents=[OwnerIntent.unclear()])
 
 
 class ResearchSource(BaseModel):

@@ -536,7 +536,7 @@ def _submit(tools: Toolbox, sections: tuple[str, ...] | None = None) -> SubmitRe
         for other in tools.store.list_approvals("pending"):
             if other.kind == "config_draft" and other.id != new_id:
                 try:
-                    tools.store.decide_approval(other.id, "edited", now)
+                    tools.store.decide_approval_if_pending(other.id, "edited", now)  # CAS: never overwrite a decision
                 except Exception:
                     pass
     except Exception:
@@ -561,7 +561,8 @@ def submit_status(tools: Toolbox) -> dict:
         a = None
     if a is None:
         return {"state": "none", "approval_id": aid}
-    state = {"pending": "pending", "approved": "approved", "rejected": "rejected", "edited": "superseded"}.get(
+    state = {"pending": "pending", "approved": "approved", "rejected": "rejected", "edited": "superseded",
+             "superseded": "superseded"}.get(
         a.decision, "pending")
     if state != "pending":
         _clear_decided(tools)  # the only write on a GET, and kv only

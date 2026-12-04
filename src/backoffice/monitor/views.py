@@ -372,9 +372,21 @@ def _sender_check_text(ap) -> str:
     return line
 
 
+def _part_text(ap) -> str:
+    """'Part N of this email.' for a held part > 0 (1-based for people); '' for part 0 and old rows."""
+    if ap.kind != "action":
+        return ""
+    try:
+        from ..core.approvals import load_bound
+        part = int(load_bound(ap).part)
+    except Exception:
+        return ""
+    return f"Part {part + 1} of this email." if part > 0 else ""
+
+
 def approval_item(ap, cfg, owner_channel: str = "telegram", stale_ids=frozenset()) -> dict:
     # the sender check rides in "reason" (the JS shows it as text), so no new item keys
-    reason = " ".join(x for x in (ap.reason, _sender_check_text(ap)) if x)
+    reason = " ".join(x for x in (_part_text(ap), ap.reason, _sender_check_text(ap)) if x)
     base = {"id": ap.id, "kind": ap.kind, "tag": _tag(ap), "title": ap.action_proposed, "reason": reason,
             "created_at": iso(ap.created_at)}
     if ap.kind == "config_draft":

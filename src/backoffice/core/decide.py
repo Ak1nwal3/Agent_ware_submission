@@ -14,7 +14,7 @@ from backoffice.contracts.tools import ActionBlocked
 
 from . import owner_text as OT
 from .blocked import blocked_text, calendar_hold
-from .scheduling import duration_min, in_hours, is_day_only, local, render_time_question
+from .scheduling import duration_min, in_hours, is_day_only, local, quote_names, render_time_question, split_services
 
 _VALID_FLAGS = set(get_args(Flag))
 _BAD_DATE = re.compile(r"invalid|impossible|end before|before start|past", re.I)
@@ -59,7 +59,8 @@ def _records(t: str, ext: Extraction, fl: list, mk, tools: Toolbox, item: Inboun
 
     if "extraction unavailable" in ext.issues:
         return owner("extraction invalid or unclear")
-    names = [li.name for li in ext.items] or ([ext.service] if ext.service else [])
+    names = [n for n, _ in quote_names(cfg, ext)] if t == "quote" else (
+        [li.name for li in ext.items] or ([ext.service] if ext.service else []))
     if t in ("quote", "question") and any(cfg.find_service(n) is None for n in names):
         fl.append("unknown_item")
     if t == "quote":
@@ -89,7 +90,7 @@ def _records(t: str, ext: Extraction, fl: list, mk, tools: Toolbox, item: Inboun
     if t == "quote":
         if not names:
             return mk("clarify", "clarify", "no items named", clarifying_question="Which services would you like a quote for?")
-        qty = [li.quantity for li in ext.items] or [1]
+        qty = [q for _, q in quote_names(cfg, ext)]
         if not all(1 <= q <= 20 for q in qty):
             return owner("quantity outside 1 to 20")
     if t == "question" and not ext.question_topics:
@@ -144,6 +145,13 @@ def decide(classification: Classification, extraction: Extraction, flags: list[s
 
     # booking
     svc = cfg.find_service(extraction.service or "") if extraction.service else None
+    both = split_services(cfg, extraction.service) if extraction.service and svc is None else None
+    if both is None and not extraction.service:  # several distinct known services in the items
+        named = list(dict.fromkeys(s.name for s in (cfg.find_service(li.name) for li in extraction.items) if s))
+        both = [cfg.find_service(n) for n in named] if len(named) > 1 else None
+    if both:  # a booking is one service in one slot: two services go to the owner (exec-p5)
+        why = " + ".join(s.name for s in both) + " in one booking"
+        return mk("ask_owner", "confirm_booking", why, needs_owner_because=why)
     if extraction.service and svc is None:
         fl.append("unknown_item")
     for li in extraction.items:

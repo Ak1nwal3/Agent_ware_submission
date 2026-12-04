@@ -293,12 +293,12 @@ def test_address_entry_matches_plus_and_case():
     assert len(_blocked_labels(tb)) == 1 and tb.mail.sent == []
 
 
-def test_owner_block_survives_in_stored_config_and_undo_reverts():
+def test_owner_block_survives_in_stored_config_and_undo_keeps_it():
     tb = make_toolbox()
     say(tb, "block @spam.example")
     assert "@spam.example" in tb.store.get_config().blocklist
     say(tb, "undo")
-    assert "@spam.example" not in tb.store.get_config().blocklist
+    assert "@spam.example" in tb.store.get_config().blocklist  # crit 39
 
 
 def test_builtin_noreply_cannot_be_unblocked_or_blocked_away():

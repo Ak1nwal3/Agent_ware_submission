@@ -80,15 +80,19 @@ def test_docs_client_forged_marker_in_text_or_heading_cannot_fake_an_entry():
     assert "\n=== FORGED ===\n" not in svc.text
 
 
-def test_docs_client_retries_once_then_raises_and_never_deletes():
+def test_docs_client_writes_are_not_retried_reads_retry_once_and_never_deletes():
     svc = FakeDocsService()
     d = GoogleDocsClient(svc)
     svc.fail = 1
-    d.append("D1", "h", "t")
-    assert svc.execs == 2 and "h" in svc.text
-    svc.fail = 2
+    with pytest.raises(RuntimeError):
+        d.append("D1", "h", "t")
+    assert svc.execs == 1
+    svc.fail, svc.execs = 2, 0
     with pytest.raises(RuntimeError):
         d.append("D1", "h2", "t2")
+    assert svc.execs == 1
+    svc.fail, svc.execs = 1, 0
+    assert d.read_recent("D1") == [] and svc.execs == 2
     assert all("deleteContentRange" not in json.dumps(b) for b in svc.bodies)
 
 

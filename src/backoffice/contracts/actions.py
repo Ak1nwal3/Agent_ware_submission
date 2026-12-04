@@ -201,6 +201,7 @@ class ApprovedAction(BaseModel):
     auth: str = "none"
     auth_detail: str = ""
     reply_to_header: str = ""  # the Reply-To address, display only
+    part: int = 0  # exec-p5: Ask index this card holds, so Approve runs under the same outbox key
 
 
 class OwnerTaskPlan(BaseModel):
@@ -248,6 +249,7 @@ class Action(BaseModel):
     origin: Origin
     provenance: Provenance = Field(default_factory=Provenance)  # accepts the old str form, serialises back to it
     input_id: str = ""  # InboundItem.id, MessageSid, job key (idempotency material in P2)
+    part: int = Field(0, ge=0, le=9)  # exec-p5: which Ask of one input; enters executor._key only when > 0
     args: ActionArgs
 
     @field_validator("provenance", mode="before")

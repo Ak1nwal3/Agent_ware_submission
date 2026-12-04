@@ -56,7 +56,7 @@ class GoogleDocsClient:
         heading = " ".join(heading.split())  # one line, so the entry marker stays parseable
         body = "\n".join(l if not _MARK.match(l) else " " + l for l in text.splitlines())  # text cannot forge a marker
         req = {"insertText": {"endOfSegmentLocation": {}, "text": f"\n=== {heading} ===\n{body}\n"}}
-        self._run(self._svc.documents().batchUpdate(documentId=doc_id, body={"requests": [req]}))
+        self._run(self._svc.documents().batchUpdate(documentId=doc_id, body={"requests": [req]}), retry=False)  # write: caller retries once
 
     def read_recent(self, doc_id: str, n: int = 5) -> list[str]:
         doc = self._run(self._svc.documents().get(documentId=doc_id))

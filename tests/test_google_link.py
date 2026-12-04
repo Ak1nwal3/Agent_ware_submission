@@ -269,6 +269,7 @@ def test_01_monitor_token_unset_bearer_rejected_session_works_no_503(w, url, bod
     c = mkclient(w.tb, w.mp, monitor=None, headers={})
     c.cookies.set("bo_session", appmod._make_session())
     assert c.post(url, json=body).status_code != 401
+    settle()  # change-account/reconnect start a daemon consent thread; do not leak it into the next test
 
 
 @pytest.mark.parametrize("url,body", [ROUTES[2], ROUTES[3]], ids=["switch", "dismiss"])

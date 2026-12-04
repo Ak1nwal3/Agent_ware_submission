@@ -194,7 +194,7 @@ def test_openai_404_no_retry_asks_owner_with_cause_and_no_leak(monkeypatch):
     tb = make_toolbox()
     tb.llm = OpenAILLM(client)
     r = process_input(booking_item(body="BODYMARKER-REQUEST-TEXT book me"), tb)
-    assert client.chat.completions.parse.call_count == 2  # classify + extract, one call each, no retry
+    assert client.chat.completions.parse.call_count == 3  # classify, tool-loop extract (no retry on 404), one plain fallback extract
     assert r.act.outcome == "asked_owner" and tb.mail.sent == []
     rows = tb.store.audit_rows("m1")
     assert any("llm_error: NotFoundError" in f"{x.decision} {x.reason} {x.result}" for x in rows)

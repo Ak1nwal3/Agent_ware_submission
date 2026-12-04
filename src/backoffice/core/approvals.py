@@ -119,7 +119,7 @@ def create(ctx: X.Ctx, args, ask: X.AskInfo) -> Approval:
         holding_note=ask.holding_note or ctx.holding_note, snippet=redact_secrets(ask.snippet)[:300],
         requested_start=ask.requested_start, requested_end=ask.requested_end,
         booking_id=(ask.extra or {}).get("booking_id"), auth=ask.auth, auth_detail=ask.auth_detail[:200],
-        reply_to_header=ask.reply_to_header[:254])
+        reply_to_header=ask.reply_to_header[:254], part=ask.part)
     summary = ask.summary or OT.esc(f"{ask.type} from {ctx.who}", 160)
     return _add(ctx.tools, it, aa, summary, ask.reason or "needs the owner", ask.why or ask.reason, ask.extra,
                 ask.requested_start, ask.requested_end, flags=ctx.flags)
@@ -246,7 +246,8 @@ def _run(ap: Approval, tools: Toolbox, edit_text: str | None, attempt: int) -> A
               "nothing sent; no tool called", ())
         return ActResult(outcome="failed", detail=TAMPERED)
     item = _item(ap, aa, tools)
-    ctx = A.Ctx(item, tools, flags=list(aa.flags), origin="owner", input_id=f"approval:{ap.id}", approval_id=ap.id)
+    ctx = A.Ctx(item, tools, flags=list(aa.flags), origin="owner", input_id=f"approval:{ap.id}", approval_id=ap.id,
+                part=aa.part)
     cfg = tools.config
 
     if (got := X.resume_unfinished(tools, ctx.key_id, ctx)) is not None:  # crashed earlier run: resume, never re-decide
@@ -330,8 +331,8 @@ def _run(ap: Approval, tools: Toolbox, edit_text: str | None, attempt: int) -> A
             r.detail = f"Moved {b.service} to {a.start.strftime('%a %d %b %H:%M')} and emailed them."
             _set_executed(tools, ap.id, ap.action_hash)
         return r if r.outcome == "acted" else back(r)
-    o = X.execute(Action(kind=a.kind, origin="owner", provenance=f"approval:{ap.id}", input_id=ctx.key_id, args=a),
-                  tools, ctx=ctx, reason="owner-approved action")
+    o = X.execute(Action(kind=a.kind, origin="owner", provenance=f"approval:{ap.id}", input_id=ctx.key_id, args=a,
+                         part=ctx.part), tools, ctx=ctx, reason="owner-approved action")
     if o.status != "done":
         return back(ActResult(outcome="failed", detail="; ".join(o.reasons) or "not done"))
     _set_executed(tools, ap.id, ap.action_hash)

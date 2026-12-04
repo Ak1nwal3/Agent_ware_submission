@@ -69,17 +69,23 @@ def _day(d: datetime) -> str:
     return d.strftime("%a %d %b")
 
 
+def time_slots(cfg: BusinessConfig, calendar: CalendarClient, svc: Service, s: datetime, now: datetime
+               ) -> list[datetime]:
+    """The free slots on day s that render_time_question offers (also stored on the Thread, exec-p5). May raise."""
+    midnight = s.replace(hour=0, minute=0, second=0, microsecond=0)
+    dur = duration_min(cfg, svc)
+    cands = [local(cfg, x) for x in calendar.find_free_slots(max(midnight, local(cfg, now)), dur, 3)]
+    return [x for x in cands if x.date() == s.date() and x > now
+            and in_hours(cfg, x, x + timedelta(minutes=dur))][:3]
+
+
 def render_time_question(cfg: BusinessConfig, calendar: CalendarClient, svc: Service, s: datetime,
                          now: datetime) -> str:
     """Fixed templates, no LLM, no prices. s is local; 00:00 means no time given."""
     day = _day(s)
     c = f"Sorry, we have no free slot on {day}. Which other day suits you?"
     try:
-        midnight = s.replace(hour=0, minute=0, second=0, microsecond=0)
-        dur = duration_min(cfg, svc)
-        cands = [local(cfg, x) for x in calendar.find_free_slots(max(midnight, local(cfg, now)), dur, 3)]
-        slots = [x for x in cands if x.date() == s.date() and x > now
-                 and in_hours(cfg, x, x + timedelta(minutes=dur))][:3]
+        slots = time_slots(cfg, calendar, svc, s, now)
     except Exception as e:
         if isinstance(e, ActionBlocked) and calendar_hold(e.reason):
             raise  # calendar off: no customer email with unchecked times; the caller turns this into an owner ask
@@ -136,14 +142,18 @@ def clean_name(name: str | None) -> str:
 
 
 def render_booking_email(cfg: BusinessConfig, service: Service, start: datetime, end: datetime,
-                         client_name: str | None) -> tuple[str, str, list[tuple[str, float]]]:
+                         client_name: str | None, extra_sections: tuple[str, ...] | list[str] = ()
+                         ) -> tuple[str, str, list[tuple[str, float]]]:
+    """extra_sections (exec-p5): code-rendered paragraphs for the other requests of the same email. Any price in
+    them must ALSO go into the BookArgs line_items so the price check covers it (the caller does that)."""
     s, e = local(cfg, start), local(cfg, end)
     when = f"{s.strftime('%A %d %B %Y')}, {s.strftime('%H:%M')} to {e.strftime('%H:%M')}"
     price = f"{cfg.currency} {service.price:,.0f}"
     body = (f"Hi {clean_name(client_name)},\n\n"
             f"Your appointment at {cfg.business_name} is confirmed.\n\n"
             f"Service: {service.name}\nWhen: {when}\nPrice: {price}\n\n"
-            f"If you need to change it, just reply to this email.\n\n"
+            + "".join(f"{x}\n\n" for x in extra_sections)
+            + f"If you need to change it, just reply to this email.\n\n"
             f"{cfg.signature}\n\n{cfg.ai_disclosure}")
     return f"Booking confirmed: {service.name}", body, [(service.name, service.price)]
 
@@ -165,11 +175,15 @@ def _tail(cfg: BusinessConfig) -> str:
     return f"{cfg.signature}\n\n{cfg.ai_disclosure}"
 
 
+def quote_rows(cfg: BusinessConfig, lines: list[tuple[Service, int]]) -> tuple[str, float]:
+    rows = "\n".join(f"{s.name}: {q} x {cfg.currency} {s.price:,.0f}" for s, q in lines)
+    return rows, sum(s.price * q for s, q in lines)
+
+
 def render_quote_email(cfg: BusinessConfig, client_name: str | None, lines: list[tuple[Service, int]]):
     """Fixed text: only list unit prices and their total appear (rule 2). Returns subject, body, line_items, total."""
     cur = cfg.currency
-    rows = "\n".join(f"{s.name}: {q} x {cur} {s.price:,.0f}" for s, q in lines)
-    total = sum(s.price * q for s, q in lines)
+    rows, total = quote_rows(cfg, lines)
     body = (f"Hi {clean_name(client_name)},\n\nThank you for your interest in {cfg.business_name}. "
             f"Here is your quote:\n\n{rows}\n\nTotal: {cur} {total:,.0f}\n\n"
             f"These are our current prices. To book, just reply to this email with a day and time.\n\n{_tail(cfg)}")
@@ -194,9 +208,8 @@ def render_reschedule_email(cfg: BusinessConfig, service: Service, start: dateti
     return f"Booking moved: {service.name}", body, [(service.name, service.price)]
 
 
-def render_answer_email(cfg: BusinessConfig, client_name: str | None, topics, services: list[Service]
-                        ) -> tuple[str, list[tuple[str, float]]]:
-    """Answer built from config only. services = the ones to list; topics decide what is shown."""
+def answer_parts(cfg: BusinessConfig, topics, services: list[Service]) -> tuple[list[str], list[tuple[str, float]]]:
+    """The config-only paragraphs of an answer (shared by the answer email and multi-ask sections)."""
     parts, items = [], []
     if "hours" in topics:
         rows = []
@@ -215,6 +228,13 @@ def render_answer_email(cfg: BusinessConfig, client_name: str | None, topics, se
         items = [(s.name, s.price) for s in services]
     elif "services" in topics:
         parts.append("Our services:\n" + "\n".join(f"{s.name} ({s.duration_min} min)" for s in services))
+    return parts, items
+
+
+def render_answer_email(cfg: BusinessConfig, client_name: str | None, topics, services: list[Service]
+                        ) -> tuple[str, list[tuple[str, float]]]:
+    """Answer built from config only. services = the ones to list; topics decide what is shown."""
+    parts, items = answer_parts(cfg, topics, services)
     if not parts:  # config has nothing for these topics: caller asks the owner
         return "", []
     body = (f"Hi {clean_name(client_name)},\n\nThank you for contacting {cfg.business_name}.\n\n"
@@ -228,3 +248,30 @@ _ZW = re.compile("[​-‏‪-‮⁠-⁤﻿]")
 def render_owner_reply_email(cfg: BusinessConfig, text: str) -> tuple[str, str]:
     body = f"{_ZW.sub('', text).strip()}\n\n{cfg.signature}\n\n{cfg.ai_disclosure}"
     return f"Re: your message to {cfg.business_name}", body
+
+
+_SPLIT = re.compile(r"\s*(?:,|&|\+|\band\b)\s*", re.I)
+_ART = re.compile(r"^(?:a|an|the|some)\s+", re.I)
+
+
+def split_services(cfg: BusinessConfig, name: str | None) -> list[Service] | None:
+    """exec-p5: "cornrows and a haircut" -> both services. Only when there are 2+ pieces and EVERY piece matches the
+    price list; plural stripping ("haircuts") happens only here, never in find_service. None = not a split."""
+    pieces = [p for p in (_ART.sub("", x.strip()) for x in _SPLIT.split(name or "")) if p]
+    if len(pieces) < 2:
+        return None
+    found = []
+    for p in pieces:
+        s = cfg.find_service(p) or (cfg.find_service(p[:-1]) if p.lower().endswith("s") else None)
+        if s is None:
+            return None
+        found.append(s)
+    return found
+
+
+def quote_names(cfg: BusinessConfig, ext: Extraction) -> list[tuple[str, int]]:
+    """(service name, quantity) pairs a quote is for: the items, else a split service, else the single service."""
+    if ext.items:
+        return [(li.name, li.quantity) for li in ext.items]
+    sp = split_services(cfg, ext.service) if cfg.find_service(ext.service or "") is None else None
+    return [(s.name, 1) for s in sp] if sp else [(ext.service, 1)] if ext.service else []

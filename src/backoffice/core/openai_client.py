@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import os
 import subprocess
 
@@ -10,6 +11,17 @@ from backoffice.contracts.tools import LLMInvalidOutput, MediaItem, T
 
 _EXT = {"audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/amr": "amr",
         "audio/wav": "wav", "audio/webm": "webm", "audio/x-m4a": "m4a"}
+
+
+def _api_error(e: Exception) -> bool:
+    """A real API / transport fault (worth one retry and the plain-call fallback), not bad model output."""
+    try:
+        import openai
+        if isinstance(e, openai.APIError):
+            return True
+    except Exception:
+        pass
+    return getattr(e, "status_code", None) is not None or isinstance(e, (ConnectionError, TimeoutError))
 
 
 class OpenAILLM:
@@ -42,6 +54,51 @@ class OpenAILLM:
                 cause = f"llm_error: {type(e).__name__}" + (f" {status}" if status else "")
                 if attempt == 1 or (status and status != 429 and status < 500):
                     break
+        un = getattr(schema, "unclear", None)
+        if un is None:
+            raise LLMInvalidOutput(schema.__name__)
+        return un(cause) if cause else un()
+
+    def complete_with_tools(self, system: str, user: str, schema: type[T], tools, run_tool, max_calls: int = 4) -> T:
+        """Tool calling with a hard cap: the 5th call, an unknown tool, a raising run_tool, bad arguments, an API error
+        after one retry or an invalid final answer all give schema.unclear(). The final answer is validated by us."""
+        names = {t.name for t in tools}
+        fns = [{"type": "function", "function": {"name": t.name, "description": t.description,
+                                                 "parameters": t.params_schema, "strict": True}} for t in tools]  # parse() needs strict
+        messages: list[dict] = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        model, used, cause = os.environ["OPENAI_MODEL"], 0, ""
+        try:
+            while True:
+                msg = None
+                for attempt in range(2):  # one retry on 429 / 5xx / connection, as complete()
+                    try:
+                        msg = self.client.chat.completions.parse(model=model, messages=messages, tools=fns,
+                                                                 response_format=schema).choices[0].message
+                        cause = ""
+                        break
+                    except Exception as e:
+                        if not _api_error(e):
+                            raise  # bad model output / validation: unclear, no retry, no plain-call fallback
+                        status = getattr(e, "status_code", None)
+                        cause = f"llm_error: {type(e).__name__}" + (f" {status}" if status else "")
+                        if attempt == 1 or (status and status != 429 and status < 500):
+                            raise
+                calls = getattr(msg, "tool_calls", None) or []
+                if not calls:
+                    return schema.model_validate_json(msg.content or "")
+                used += len(calls)
+                if used > max_calls:
+                    break
+                messages.append({"role": "assistant", "content": msg.content, "tool_calls": [
+                    {"id": c.id, "type": "function", "function": {"name": c.function.name, "arguments": c.function.arguments}}
+                    for c in calls]})
+                for c in calls:
+                    if c.function.name not in names:
+                        raise KeyError(c.function.name)
+                    messages.append({"role": "tool", "tool_call_id": c.id,
+                                     "content": run_tool(c.function.name, json.loads(c.function.arguments or "{}"))})
+        except Exception:  # bad JSON / validation, unknown tool, tool error: plain unclear; API errors set `cause` above
+            pass
         un = getattr(schema, "unclear", None)
         if un is None:
             raise LLMInvalidOutput(schema.__name__)

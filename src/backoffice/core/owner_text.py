@@ -394,6 +394,9 @@ def docs_created(name, env, doc_id):
 def research_unavailable(): return f"{INFO} *Research is not available right now.*"
 def research_paused(): return f"{PAUSE} *Not done:* I am paused. Send *resume* first."
 def research_summary(answer): return f"{INFO} *Research*\n\n{esc(answer, 400)}\n\nSaved to your Research doc."
+def research_unsaved(answer, why): return f"{INFO} *Research*\n\n{esc(answer, 600)}\n\n_Not saved to Docs: {esc(why, 100)}_"
+def voice_blocklist_refused(): return f"{NO} Please type block / unblock commands instead of sending them as a voice note. Nothing was changed."
+def voice_applied(aid, text): return f"{INFO} Heard: " + chr(34) + esc(text, 40) + chr(34) + f". I applied draft {aid}. Reply undo if that was wrong."
 def intent_unclear(text): return commands(text)
 def tell_change(): return f"{PEN} Tell me what to change."
 def plan_edit(): return f"{PEN} Send me the new instruction and I will make a new preview. This one is still waiting."
